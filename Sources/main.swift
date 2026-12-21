@@ -53,9 +53,14 @@ func deliver(_ recording: Recording, engine: String? = nil) {
       recording.meta.target = threadId
       recording.meta.targetTitle = T3.title(of: threadId)
       try? recording.save()
-      let images = recording.imageFiles.map {
-        T3.Image(file: $0, mimeType: Screenshot.isClip($0) ? "video/quicktime" : "image/png")
-      }
+      // A clip goes with still frames the model can see; the video is there to dig into.
+      let images = recording.imageFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+        .flatMap { file in
+          Screenshot.isClip(file)
+            ? [T3.Image(file: file, mimeType: "video/quicktime")]
+              + Screenshot.frames(of: file).map { T3.Image(file: $0, mimeType: "image/jpeg") }
+            : [T3.Image(file: file, mimeType: "image/png")]
+        }
       try T3.send(messageText(recording), images: images, to: threadId)
       recording.meta.status = .sent
       recording.meta.sentAt = Date()

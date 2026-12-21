@@ -1,3 +1,4 @@
+import AVFoundation
 // Scenario tests for the recording store and speech engines. Run: tests/run.sh
 import AppKit
 import Foundation
@@ -224,6 +225,22 @@ check(!Screenshot.looksBlank(screenImage), "41. a snapshot with real content is 
 let clipFile = Screenshot.nextFile(in: shotFile!.deletingLastPathComponent(), prefix: "clip", ext: "mov")
 check(clipFile.lastPathComponent == "clip-1.mov" && Screenshot.isClip(clipFile) && !Screenshot.isClip(shotFile!),
   "42. screen recordings are clip-N.mov and told apart from screenshots")
+
+print("Scenario: a screen recording is shrunk on stop and sent with still frames")
+let movie = shotFile!.deletingLastPathComponent().appendingPathComponent("clip-2.mov")
+_ = try run("/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=3456x2234:rate=30:duration=12",
+  "-c:v", "h264_videotoolbox", "-b:v", "11M", movie.path])
+let bigBytes = (try fm.attributesOfItem(atPath: movie.path)[.size] as? Int) ?? 0
+await Screenshot.shrink(movie)
+let smallBytes = (try fm.attributesOfItem(atPath: movie.path)[.size] as? Int) ?? 0
+let track = try await AVURLAsset(url: movie).loadTracks(withMediaType: .video).first
+let size = try await track?.load(.naturalSize) ?? .zero
+check(size.width == 1280 && abs(size.height - 1280 * 2234 / 3456) < 2 && smallBytes < bigBytes,
+  "43. a clip is re-encoded in place, 1280 wide, aspect kept (\(Int(size.width))x\(Int(size.height)), \(bigBytes / 1000) KB -> \(smallBytes / 1000) KB)")
+let frames = Screenshot.frames(of: movie)
+check(frames.map(\.lastPathComponent) == ["clip-2-at-0m00s.jpg", "clip-2-at-0m05s.jpg", "clip-2-at-0m10s.jpg"],
+  "44. a 12 s clip sends three frames, named by time (\(frames.map(\.lastPathComponent)))")
+check(frames.allSatisfy { NSImage(contentsOf: $0) != nil }, "45. the frames are readable images")
 
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")

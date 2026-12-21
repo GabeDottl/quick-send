@@ -24,13 +24,21 @@ final class Screenshot {
     let file = Self.nextFile(in: folder, prefix: "clip", ext: "mov")
     clip = launch(["-v", "-x", "-D", "\(Self.displayIndex(of: activeScreen()))"], file: file) {
       [weak self] file in
-      self?.clip = nil
-      completion(file)
+      guard let file else {
+        self?.clip = nil
+        return completion(nil)
+      }
+      // Still recording as far as Send is concerned until the smaller copy is in place.
+      Task {
+        await Self.shrink(file)
+        self?.clip = nil
+        completion(file)
+      }
     }
   }
 
   /// Interrupting saves the clip; its completion then runs with the file.
-  func stopClip() { clip?.interrupt() }
+  func stopClip() { if clip?.isRunning == true { clip?.interrupt() } }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard !isCapturing else { return }
@@ -128,6 +136,47 @@ final class Screenshot {
   }
 
   static func isClip(_ file: URL) -> Bool { file.pathExtension == "mov" }
+
+  /// Re-encodes a clip in place at 1280 wide, aspect kept: a full Retina recording runs about 84 MB a
+  /// minute; this is about a third of that. On failure the original stays.
+  @MainActor static func shrink(_ file: URL) async {
+    let small = file.deletingPathExtension().appendingPathExtension("small.mov")
+    guard let export = AVAssetExportSession(
+      asset: AVURLAsset(url: file), presetName: AVAssetExportPreset1280x720)
+    else { return }
+    do {
+      try await export.export(to: small, as: .mov)
+      _ = try FileManager.default.replaceItemAt(file, withItemAt: small)
+    } catch {
+      log("could not shrink \(file.lastPathComponent): \(error.localizedDescription)")
+      try? FileManager.default.removeItem(at: small)
+    }
+  }
+
+  /// Still frames for models that cannot watch video: one every 5 s, at most 8 spread over
+  /// longer clips, written beside the clip as clip-N-at-1m05s.jpg.
+  static func frames(of clip: URL) -> [URL] {
+    let asset = AVURLAsset(url: clip)
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 1280, height: 1280)
+    generator.requestedTimeToleranceBefore = .zero
+    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+    let duration = asset.duration.seconds
+    guard duration.isFinite, duration > 0 else { return [] }
+    let step = max(5, duration / 8)
+    let base = clip.deletingPathExtension().lastPathComponent
+    return stride(from: 0, to: duration, by: step).compactMap { second in
+      guard let image = try? generator.copyCGImage(
+        at: CMTime(seconds: second, preferredTimescale: 600), actualTime: nil)
+      else { return nil }
+      let name = String(format: "%@-at-%dm%02ds.jpg", base, Int(second) / 60, Int(second) % 60)
+      let file = clip.deletingLastPathComponent().appendingPathComponent(name)
+      let jpeg = NSBitmapImageRep(cgImage: image).representation(
+        using: .jpeg, properties: [.compressionFactor: 0.7])
+      return (try? jpeg?.write(to: file)) != nil ? file : nil
+    }
+  }
 
   /// The first frame of a clip, or the image itself, for thumbnails.
   static func preview(_ file: URL) -> NSImage? {
