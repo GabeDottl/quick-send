@@ -12,12 +12,25 @@ final class Screenshot {
   private var picker: Process?
   var isCapturing: Bool { overlay != nil || picker != nil }
 
-  /// A video clip of part of the screen, through macOS's own video toolbar (Command+Shift+5):
-  /// drag an area, Record, stop from the menu bar. No sound: the voice recording keeps the mic.
-  func record(into folder: URL, completion: @escaping (URL?) -> Void) {
-    guard !isCapturing else { return }
-    launch(["-i", "-U", "-J", "video", "-x"], file: Self.nextFile(in: folder, prefix: "clip", ext: "mov"), completion)
+  /// A screen recording in progress; screenshots can still be taken while it runs.
+  private var clip: Process?
+  var isRecordingClip: Bool { clip != nil }
+
+  /// Records the display under the pointer until `stopClip`, with no UI of its own, so the pill
+  /// stays up and another screen recorder can run at the same time. No sound: the voice
+  /// recording keeps the mic.
+  func startClip(into folder: URL, completion: @escaping (URL?) -> Void) {
+    guard clip == nil else { return }
+    let file = Self.nextFile(in: folder, prefix: "clip", ext: "mov")
+    clip = launch(["-v", "-x", "-D", "\(Self.displayIndex(of: activeScreen()))"], file: file) {
+      [weak self] file in
+      self?.clip = nil
+      completion(file)
+    }
   }
+
+  /// Interrupting saves the clip; its completion then runs with the file.
+  func stopClip() { clip?.interrupt() }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard !isCapturing else { return }
@@ -28,8 +41,7 @@ final class Screenshot {
       CGRequestScreenCaptureAccess()
       return crosshair(into: folder, completion)
     }
-    let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-      ?? NSScreen.main!
+    let screen = activeScreen()
     guard let frozen = Self.snapshot(of: screen), !Self.looksBlank(frozen) else {
       log("the screen snapshot was blank; using the crosshair")
       return crosshair(into: folder, completion)
@@ -67,34 +79,41 @@ final class Screenshot {
   static let timeout: TimeInterval = 30
   private var escape: EventHotKeyRef?
 
-  /// Interrupt, not terminate: a recording interrupted this way still saves its clip.
+  /// Closes the picker or overlay and stops a clip, saving what it recorded.
   func stop() {
     picker?.interrupt()
+    stopClip()
     (overlay?.contentView as? FreezeView)?.finish?(nil)
   }
 
   /// macOS's own selection (`screencapture -i`): drag an area, Space for a window, Escape
   /// cancels. It works over full-screen apps and needs no overlay of ours.
   private func crosshair(into folder: URL, _ completion: @escaping (URL?) -> Void) {
-    launch(["-i", "-x"], file: Self.nextFile(in: folder), completion)
+    picker = launch(["-i", "-x"], file: Self.nextFile(in: folder)) { [weak self] file in
+      self?.picker = nil
+      completion(file)
+    }
   }
 
-  private func launch(_ arguments: [String], file: URL, _ completion: @escaping (URL?) -> Void) {
+  /// Runs `screencapture`; `completion` gets the file on the main queue once it exits.
+  private func launch(_ arguments: [String], file: URL, _ completion: @escaping (URL?) -> Void)
+    -> Process?
+  {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     process.arguments = arguments + [file.path]
     process.terminationHandler = { _ in
       DispatchQueue.main.async {
-        self.picker = nil
         completion(FileManager.default.fileExists(atPath: file.path) ? file : nil)
       }
     }
     do {
       try process.run()
-      picker = process
+      return process
     } catch {
       log("screencapture did not start: \(error)")
       completion(nil)
+      return nil
     }
   }
 
@@ -145,14 +164,19 @@ final class Screenshot {
     return (0..<3).allSatisfy { high[$0] - low[$0] < 8 }
   }
 
-  /// The display's pixels right now, via `screencapture -x -D n` (no sound, no UI).
-  static func snapshot(of screen: NSScreen) -> CGImage? {
+  /// The screen's number for `screencapture -D`, counted from 1.
+  static func displayIndex(of screen: NSScreen) -> Int {
     let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
     var count: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &count)
     var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
     CGGetActiveDisplayList(count, &displays, &count)
-    let index = (displays.firstIndex { $0 == id } ?? 0) + 1
+    return (displays.firstIndex { $0 == id } ?? 0) + 1
+  }
+
+  /// The display's pixels right now, via `screencapture -x -D n` (no sound, no UI).
+  static func snapshot(of screen: NSScreen) -> CGImage? {
+    let index = displayIndex(of: screen)
     let file = FileManager.default.temporaryDirectory
       .appendingPathComponent("quick-send-freeze-\(UUID().uuidString).png")
     defer { try? FileManager.default.removeItem(at: file) }
@@ -245,4 +269,9 @@ private final class FreezeView: NSView {
     self.finish = nil
     finish?(rect)
   }
+}
+
+func activeScreen() -> NSScreen {
+  let mouse = NSEvent.mouseLocation
+  return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
 }

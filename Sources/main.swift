@@ -162,13 +162,15 @@ struct Thumbnails: View {
 }
 
 /// The round camera and video buttons beside the pill.
-func sideButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+func sideButton(
+  _ symbol: String, help: String, active: Bool = false, action: @escaping () -> Void
+) -> some View {
   Button(action: action) {
     Image(systemName: symbol)
       .font(.system(size: 13, weight: .semibold))
       .foregroundColor(.white)
       .frame(width: 36, height: 36)
-      .background(Circle().fill(Color(white: 0.11)))
+      .background(Circle().fill(active ? Color(red: 0.85, green: 0.2, blue: 0.2) : Color(white: 0.11)))
       .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
   }
   .buttonStyle(.plain)
@@ -247,16 +249,11 @@ enum Toast {
   }
 }
 
-func activeScreen() -> NSScreen {
-  let mouse = NSEvent.mouseLocation
-  return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
-}
-
 // MARK: Text box
 
 final class Panel: NSPanel {
   override var canBecomeKey: Bool { true }
-  override func cancelOperation(_ sender: Any?) { orderOut(nil) }  // Escape
+  override func cancelOperation(_ sender: Any?) { (delegate as? TextBox)?.hide() }  // Escape
 }
 
 final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
@@ -303,7 +300,7 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     video.contentTintColor = .secondaryLabelColor
     video.target = self
     video.action = #selector(takeClip)
-    video.toolTip = "Add a screen recording"
+    video.toolTip = "Record the screen"
     thumbnails.orientation = .horizontal
     thumbnails.spacing = 6
 
@@ -337,29 +334,56 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     field.currentEditor()?.moveToEndOfDocument(nil)
   }
 
-  func toggle() { panel.isVisible ? panel.orderOut(nil) : show() }
+  func toggle() { panel.isVisible ? hide() : show() }
 
+  /// Hiding stops a screen recording, so none runs on unseen.
+  func hide() {
+    screenshot.stopClip()
+    panel.orderOut(nil)
+  }
+
+  /// The box stays up while the screen records, so the stop button stays in reach.
   func windowDidResignKey(_ notification: Notification) {
-    if !screenshot.isCapturing { panel.orderOut(nil) }
+    if !screenshot.isCapturing && !screenshot.isRecordingClip { panel.orderOut(nil) }
   }
 
   @objc func takeScreenshot() { capture(clip: false) }
   @objc func takeClip() { capture(clip: true) }
 
   private func capture(clip: Bool) {
-    guard !screenshot.isCapturing,
-      let draft = draft ?? (try? Store.create(status: .recording, kind: .text))
-    else { return }
+    guard let draft = draft ?? (try? Store.create(status: .recording, kind: .text)) else { return }
     self.draft = draft
-    panel.orderOut(nil)
     let done = { [self] (file: URL?) in
       if let file {
         self.draft?.meta.images.append(file.lastPathComponent)
         try? self.draft?.save()
       }
+      if sendAfterClip { return send() }
       show()
     }
-    clip ? screenshot.record(into: draft.folder, completion: done) : screenshot.capture(into: draft.folder, completion: done)
+    if clip {
+      if screenshot.isRecordingClip { return screenshot.stopClip() }
+      screenshot.startClip(into: draft.folder) { [self] file in
+        setClipButton(recording: false)
+        done(file)
+      }
+      setClipButton(recording: screenshot.isRecordingClip)
+      return
+    }
+    guard !screenshot.isCapturing else { return }
+    panel.orderOut(nil)
+    screenshot.capture(into: draft.folder, completion: done)
+  }
+
+  /// Enter while the screen records: stop the clip, then send with it.
+  private var sendAfterClip = false
+
+  private func setClipButton(recording: Bool) {
+    video.image = NSImage(
+      systemSymbolName: recording ? "stop.fill" : "video.fill",
+      accessibilityDescription: recording ? "Stop screen recording" : "Record the screen")
+    video.contentTintColor = recording ? .systemRed : .secondaryLabelColor
+    video.toolTip = recording ? "Stop the screen recording" : "Record the screen"
   }
 
   private func layoutThumbnails() {
@@ -392,11 +416,22 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
   func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
     guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+    if screenshot.isRecordingClip {
+      sendAfterClip = true
+      screenshot.stopClip()
+      return true
+    }
+    send()
+    return true
+  }
+
+  private func send() {
+    sendAfterClip = false
     let message = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !message.isEmpty || !(draft?.meta.images.isEmpty ?? true) else { return true }
+    guard !message.isEmpty || !(draft?.meta.images.isEmpty ?? true) else { return }
     guard var recording = draft ?? (try? Store.create(status: .recording, kind: .text)) else {
       NSSound(named: "Basso")?.play()
-      return true
+      return
     }
     recording.meta.transcript = message
     recording.meta.status = .transcribed
@@ -405,7 +440,6 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     field.stringValue = ""
     panel.orderOut(nil)
     deliver(recording)
-    return true
   }
 }
 
@@ -416,10 +450,12 @@ final class PillModel: ObservableObject {
   @Published var bars = [CGFloat](repeating: 0, count: barCount)
   @Published var shots: [URL] = []
   @Published var error: String?
+  @Published var recordingClip = false
 
   func reset() {
     bars = [CGFloat](repeating: 0, count: Self.barCount)
     shots = []
+    recordingClip = false
     error = nil
   }
 }
@@ -462,7 +498,10 @@ struct PillView: View {
         .background(Capsule().fill(Color(white: 0.11)))
         .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
         sideButton("camera.fill", help: "Add a screenshot", action: screenshot)
-        sideButton("video.fill", help: "Add a screen recording", action: clip)
+        sideButton(
+          model.recordingClip ? "stop.fill" : "video.fill",
+          help: model.recordingClip ? "Stop the screen recording" : "Record the screen",
+          active: model.recordingClip, action: clip)
       }
     }
     .padding(6)
@@ -685,9 +724,11 @@ final class Voice {
   }
 
   func finish() {
-    if screenshot.isCapturing {
+    if screenshot.isCapturing || screenshot.isRecordingClip {
+      // Interrupt only once: a second SIGINT could stop the clip before it is written.
+      if !finishAfterCapture { screenshot.stop() }
       finishAfterCapture = true
-      return screenshot.stop()
+      return
     }
     finishAfterCapture = false
     guard var recording = stop() else { return }
@@ -700,10 +741,7 @@ final class Voice {
   }
 
   private func capture(clip: Bool) {
-    guard let folder = recording?.folder, !screenshot.isCapturing else { return }
-    // Escape belongs to the screenshot picker while it is open.
-    unregisterHotKey(3, &escapeHotKey)
-    pill.orderOut(nil)
+    guard let folder = recording?.folder else { return }
     let done = { [self] (file: URL?) in
       guard isRecording else { return }
       if let file {
@@ -712,13 +750,31 @@ final class Voice {
         try? recording?.save()
       }
       if finishAfterCapture { return finish() }
+      resizePill()
+    }
+    if clip {
+      // The pill stays up while the screen records; the button turns red and stops it.
+      if screenshot.isRecordingClip { return screenshot.stopClip() }
+      model.recordingClip = true
+      screenshot.startClip(into: folder) { [self] file in
+        model.recordingClip = false
+        done(file)
+      }
+      return
+    }
+    guard !screenshot.isCapturing else { return }
+    // Escape belongs to the screenshot picker while it is open.
+    unregisterHotKey(3, &escapeHotKey)
+    pill.orderOut(nil)
+    screenshot.capture(into: folder) { [self] file in
+      done(file)
+      guard isRecording else { return }
       registerEscape()
       showPill()
     }
-    clip ? screenshot.record(into: folder, completion: done) : screenshot.capture(into: folder, completion: done)
   }
 
-  /// Set when Send is pressed while a clip records: the clip is stopped and saved, then sent.
+  /// Set when Send is pressed during a capture: the clip or picker is stopped, then all is sent.
   private var finishAfterCapture = false
 
   private func removeShot(_ file: URL) {
@@ -781,6 +837,8 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "transcribe" {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 Store.purge()
+// Hourly too, since the app runs for weeks and clips should go after three days.
+Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in Store.purge() }
 let recovered = Store.recoverInterrupted()
 let textBox = TextBox()
 let voice = Voice()

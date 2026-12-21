@@ -74,6 +74,8 @@ struct Recording {
 enum Store {
   static var root = Config.current.dataURL.appendingPathComponent("recordings")
   static let retention: TimeInterval = 30 * 24 * 3600
+  /// Screen recordings are large, so they go sooner. T3 keeps its own copy of what was sent.
+  static let clipRetention: TimeInterval = 3 * 24 * 3600
 
   private static let folderName: DateFormatter = {
     let formatter = DateFormatter()
@@ -134,8 +136,17 @@ enum Store {
   }
 
   static func purge(olderThan age: TimeInterval = retention, now: Date = Date()) {
-    for recording in all() where now.timeIntervalSince(recording.meta.createdAt) > age {
-      try? FileManager.default.removeItem(at: recording.folder)
+    for var recording in all() {
+      let elapsed = now.timeIntervalSince(recording.meta.createdAt)
+      if elapsed > age {
+        try? FileManager.default.removeItem(at: recording.folder)
+      } else if elapsed > clipRetention, recording.meta.images.contains(where: { $0.hasSuffix(".mov") }) {
+        for clip in recording.meta.images where clip.hasSuffix(".mov") {
+          try? FileManager.default.removeItem(at: recording.folder.appendingPathComponent(clip))
+        }
+        recording.meta.images.removeAll { $0.hasSuffix(".mov") }
+        try? recording.save()
+      }
     }
   }
 }

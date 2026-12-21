@@ -91,9 +91,19 @@ print("Scenario: listing and retention")
 let old = try Store.create(status: .sent, kind: .voice, at: Date().addingTimeInterval(-31 * 24 * 3600))
 check(Store.all().first?.id == text.id, "17. newest first")
 check(Store.all().contains { $0.id == old.id }, "18. a 31-day-old message is listed before the purge")
+let fm0 = FileManager.default
 Store.purge()
 check(!FileManager.default.fileExists(atPath: old.folder.path), "19. purge deletes messages older than 30 days")
-check(Store.all().count == 4, "20. purge keeps everything newer (\(Store.all().count) left)")
+var clipped = try Store.create(status: .sent, kind: .voice, at: Date().addingTimeInterval(-4 * 24 * 3600))
+clipped.meta.images = ["shot-1.png", "clip-1.mov"]
+try clipped.save()
+for name in clipped.meta.images { try Data([1]).write(to: clipped.folder.appendingPathComponent(name)) }
+check(Store.all().count == 5, "20. purge keeps everything newer (\(Store.all().count) left)")
+Store.purge()
+check(!fm0.fileExists(atPath: clipped.folder.appendingPathComponent("clip-1.mov").path)
+  && fm0.fileExists(atPath: clipped.folder.appendingPathComponent("shot-1.png").path)
+  && Store.load(clipped.folder)?.meta.images == ["shot-1.png"],
+  "20a. screen recordings go after 3 days; the message and its screenshots stay")
 
 print("Scenario: speech engine selection and fallback")
 let fm = FileManager.default

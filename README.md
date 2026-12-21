@@ -34,7 +34,7 @@ Every message is saved to disk before it is sent, so a crash, a failed transcrip
 | Control+Space | Recording starts. Press again, or click ✓, to transcribe and send to the voice target. |
 | Escape, or X | Cancels a recording. The audio is kept, so you can recover it. |
 | Camera button | macOS's own crosshair: drag an area, press Space to pick a window, Escape cancels. Click a thumbnail to remove it. With `screenshotMode` set to `freeze`, the display under the pointer freezes first and you drag on the still picture; Escape or 30 seconds cancels. |
-| Video button | macOS's own screen recording toolbar: drag an area, click Record, and stop with the stop button in the menu bar. The clip has no sound; your voice is still recorded by the pill. Send while a clip records stops it and sends it. Clips reach T3 as video files the agent can open by path. |
+| Video button | Records the whole display under the pointer; the button turns red, and clicking it again stops. The pill stays up, and another screen recorder (for a demo) can run at the same time. Clips have no sound: your voice is recorded by the pill. Send while recording stops the clip and sends it. Clips reach T3 as video files and are deleted from Quick Send after 3 days. |
 
 Voice messages start with a line like `[Voice dictation via Quick Send · 0:42 · 2 images]`, so the agent knows the text was spoken and may hold transcription errors. Typed messages are sent unchanged.
 
@@ -86,7 +86,7 @@ Words go to Deepgram as keyterm hints, kept under its 500-token limit. Replaceme
 
 <img src="docs/dictations.png" width="400" alt="The Dictations list: a transcript ready to Send, and a cancelled recording with Retry">
 
-Each message is a folder in `<dataFolder>/recordings/<timestamp>/`, holding `audio.wav`, any screenshots and `meta.json` (status, target, transcript, engine). Audio reaches the disk every second while you talk, and a recording cut off by a crash is repaired at the next launch. At each launch, folders older than 30 days are deleted, unsent ones included.
+Each message is a folder in `<dataFolder>/recordings/<timestamp>/`, holding `audio.wav`, any screenshots and `meta.json` (status, target, transcript, engine). Audio reaches the disk every second while you talk, and a recording cut off by a crash is repaired at the next launch. Every hour, folders older than 30 days are deleted, unsent ones included, and screen recordings older than 3 days.
 
 The waveform icon in the menu bar opens this list. It shows a badge while a failed or unsent message from the last day exists; cancelled ones do not badge. The list's footer picks the microphone and the speech engine.
 
