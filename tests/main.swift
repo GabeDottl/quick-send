@@ -1,0 +1,212 @@
+// Scenario tests for the recording store and speech engines. Run: tests/run.sh
+import AppKit
+import Foundation
+
+var failures = 0
+func check(_ condition: Bool, _ label: String, file: StaticString = #file, line: UInt = #line) {
+  if condition {
+    print("  ok    \(label)")
+  } else {
+    failures += 1
+    print("  FAIL  \(label)  (\(file):\(line))")
+  }
+}
+
+func wavSizes(_ url: URL) -> (riff: UInt32, data: UInt32, fileBytes: Int) {
+  let data = try! Data(contentsOf: url)
+  func u32(_ offset: Int) -> UInt32 {
+    data.subdata(in: offset..<offset + 4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+  }
+  return (u32(4), u32(40), data.count)
+}
+
+Config.file = FileManager.default.temporaryDirectory.appendingPathComponent("quick-send-tests-config-\(UUID().uuidString).json")
+Config.current = Config()
+Store.root = FileManager.default.temporaryDirectory
+  .appendingPathComponent("quick-send-tests-\(UUID().uuidString)")
+let samples = [Int16](repeating: 1000, count: 16_000)  // one second of audio
+Vocabulary.folder = Store.root
+Vocabulary.monologueDatabase = Store.root.appendingPathComponent("monologue/db.sqlite")
+
+print("Scenario: a recording that closes normally")
+var normal = try Store.create(status: .recording, kind: .voice)
+let writer = try WAVWriter(normal.audio)
+samples.withUnsafeBufferPointer { writer.append($0) }
+let seconds = writer.close()
+check(seconds == 1, "0. close reports the length in seconds (\(seconds))")
+var sizes = wavSizes(normal.audio)
+check(sizes.data == 32_000, "1. data chunk size counts every sample byte (\(sizes.data))")
+check(sizes.riff == 36 + 32_000, "2. RIFF size matches the data")
+normal.meta.status = .recorded
+try normal.save()
+check(normal.retryStep == .transcribe, "3. a recorded, untranscribed message retries transcription")
+
+print("Scenario: the app is killed mid-recording")
+let crashed = try Store.create(status: .recording, kind: .voice)
+let crashWriter = try WAVWriter(crashed.audio)
+samples.withUnsafeBufferPointer { crashWriter.append($0) }
+// No close(): the header still says zero bytes, as after a kill -9. Add a torn half sample.
+let handle = try FileHandle(forWritingTo: crashed.audio)
+handle.seekToEndOfFile()
+handle.write(Data([0x7F]))
+try handle.close()
+check(wavSizes(crashed.audio).data == 0, "4. before recovery the header is stale")
+let recovered = Store.recoverInterrupted(except: normal.folder)
+check(recovered.map(\.id) == [crashed.id], "5. recovery finds exactly the interrupted recording")
+sizes = wavSizes(crashed.audio)
+check(Store.load(crashed.folder)?.meta.duration == 1, "6a. recovery stores the length")
+check(sizes.data == 32_000, "6. recovery rebuilds the data size and drops the torn byte (\(sizes.data))")
+let reloaded = Store.load(crashed.folder)!
+check(reloaded.meta.status == .recorded && reloaded.meta.recovered, "7. it is marked recorded and recovered")
+check(reloaded.retryStep == .transcribe, "8. so it offers to retry transcription")
+check(Store.recoverInterrupted().isEmpty, "9. a second launch recovers nothing new")
+
+print("Scenario: failures keep everything and point retry at the failed step")
+var failedSend = reloaded
+failedSend.meta.transcript = "hello"
+failedSend.meta.status = .failed
+failedSend.meta.failedStep = .send
+failedSend.meta.error = "could not reach T3"
+try failedSend.save()
+check(Store.load(failedSend.folder)?.retryStep == .send, "10. a failed send retries the send, not transcription")
+check(failedSend.hasAudio, "11. the audio is still on disk after a failed send")
+failedSend.meta.status = .sent
+try failedSend.save()
+check(Store.load(failedSend.folder)?.retryStep == nil, "12. a sent message has nothing to retry")
+check(failedSend.hasAudio, "13. the audio is kept after a successful send too")
+
+print("Scenario: cancel keeps the files, and a text message with only screenshots can send")
+var cancelled = try Store.create(status: .recording, kind: .voice)
+cancelled.meta.status = .cancelled
+try cancelled.save()
+check(cancelled.retryStep == .send, "14. a cancelled recording without audio can still be sent")
+var text = try Store.create(status: .transcribed, kind: .text)
+text.meta.transcript = "look"
+text.meta.images = ["shot-1.png"]
+try text.save()
+check(Store.load(text.folder)?.meta.kind == "text", "15. kind survives a save and load")
+check(Store.load(text.folder)?.retryStep == .send, "16. a transcribed text message retries the send")
+
+print("Scenario: listing and retention")
+let old = try Store.create(status: .sent, kind: .voice, at: Date().addingTimeInterval(-31 * 24 * 3600))
+check(Store.all().first?.id == text.id, "17. newest first")
+check(Store.all().contains { $0.id == old.id }, "18. a 31-day-old message is listed before the purge")
+Store.purge()
+check(!FileManager.default.fileExists(atPath: old.folder.path), "19. purge deletes messages older than 30 days")
+check(Store.all().count == 4, "20. purge keeps everything newer (\(Store.all().count) left)")
+
+print("Scenario: speech engine selection and fallback")
+let fm = FileManager.default
+func script(_ name: String, _ body: String) -> String {
+  let url = Store.root.appendingPathComponent(name)
+  try! "#!/bin/sh\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
+  try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+  return url.path
+}
+Config.current.appleSpeechHelper = script("apple.sh", #"echo '{"value":"from apple"}'"#)
+Config.current.speechCommand = script("engine.sh", #"echo '{"value":"from command"}'"#)
+let audio = normal.audio
+check(Speech.selected == "deepgram", "21. Deepgram is the default engine")
+Config.current.speechEngine = "command"
+var result = try Speech.transcribe(audio)
+check(result.text == "from command" && result.engine == "command" && !result.fallback,
+  "22. the selected engine runs (\(result.engine): \(result.text))")
+result = try Speech.transcribe(audio, engine: "apple")
+check(result.engine == "apple" && !result.fallback, "23. a per-recording engine overrides the selection")
+Config.current.speechCommand = script("broken.sh", "echo boom >&2; exit 3")
+result = try Speech.transcribe(audio)
+check(result.text == "from apple" && result.fallback, "24. a failing engine falls back to Apple")
+var fellBack = try Store.create(status: .sent, kind: .voice)
+try fm.copyItem(at: audio, to: fellBack.audio)
+fellBack.meta.engine = result.engine
+fellBack.meta.fallback = result.fallback
+try fellBack.save()
+check(Store.load(fellBack.folder)?.meta.engineLabel == "Apple (fallback)", "25. the card says Apple (fallback)")
+check(fellBack.retryStep == .transcribe, "26. a sent fallback recording can be re-transcribed")
+
+print("Scenario: Retry only transcribes; Send is a separate step")
+Config.current.speechEngine = "command"
+Config.current.speechCommand = script("engine2.sh", #"echo '{"value":"recovered words"}'"#)
+Config.current.t3Origin = "http://127.0.0.1:9"  // any send attempt would fail here
+var canceledVoice = try Store.create(status: .cancelled, kind: .voice)
+try fm.copyItem(at: audio, to: canceledVoice.audio)
+try canceledVoice.save()
+check(canceledVoice.retryStep == .transcribe, "26a. a cancelled recording starts at Retry")
+try canceledVoice.transcribe()
+let afterRetry = Store.load(canceledVoice.folder)!
+check(afterRetry.meta.status == .transcribed && afterRetry.meta.sentAt == nil && afterRetry.meta.error == nil,
+  "26b. Retry transcribes and never sends (status \(afterRetry.meta.status))")
+check(afterRetry.meta.transcript == "recovered words", "26c. the new transcript is saved for review")
+check(afterRetry.retryStep == .send, "26d. the card then offers Send")
+var failedAtSend = afterRetry
+failedAtSend.meta.status = .failed
+failedAtSend.meta.failedStep = .send
+check(failedAtSend.retryStep == .send, "26e. a failed send goes straight to Send, no re-transcribe")
+
+print("Scenario: the Deepgram key never reaches the log")
+let secret = "dg-test-SECRET-\(UUID().uuidString)"
+let fakeEnv = Store.root.appendingPathComponent("fake.env")
+Config.current.deepgramKeyFile = fakeEnv.path
+try "OTHER=1\nDEEPGRAM_API_KEY=\"\(secret)\"\n".write(to: fakeEnv, atomically: true, encoding: .utf8)
+check(Speech.deepgramKey() == secret, "27. the key is read from the env file at runtime")
+let logFile = Store.root.appendingPathComponent("stderr.log")
+fm.createFile(atPath: logFile.path, contents: nil)
+let savedErr = dup(2)
+dup2(open(logFile.path, O_WRONLY), 2)
+Config.current.speechEngine = "deepgram"
+result = try Speech.transcribe(audio)  // Deepgram rejects the fake key, so this falls back
+fflush(stderr)
+dup2(savedErr, 2)
+let logged = try String(contentsOf: logFile, encoding: .utf8)
+check(result.fallback && logged.contains("falling back"), "28. a rejected key falls back and is logged")
+check(!logged.contains(secret), "29. the key does not appear in the log")
+try? fm.removeItem(at: Config.file)
+
+print("Scenario: one vocabulary, synced from Monologue")
+try fm.createDirectory(at: Vocabulary.monologueDatabase.deletingLastPathComponent(), withIntermediateDirectories: true)
+try run("/usr/bin/sqlite3", [Vocabulary.monologueDatabase.path, """
+  create table dictionaryWords (id text primary key, text text not null, replacement text, type text not null, timestamp real not null);
+  insert into dictionaryWords values ('1','Zorbium',null,'manual',1), ('2','zor bee um','Zorbium','manual',2),
+    ('3','Muse',null,'manual',3), ('4','glimmer box','GlimmerBox','manual',4), ('5','Blue Harbor',null,'manual',5);
+  """])
+let before = try Data(contentsOf: Vocabulary.monologueDatabase)
+let beforeDate = try Vocabulary.monologueDatabase.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+var vocab = Vocabulary.current()
+check(vocab.contains { $0.text == "zor bee um" && $0.replacement == "Zorbium" }, "30. Monologue's replacements are read")
+check(vocab.contains { $0.text == "Quick Send" }, "31. Quick Send's own entries merge in (\(vocab.count) total)")
+check(fm.fileExists(atPath: Vocabulary.mergedFile.path), "32. the merged dictionary.json is written")
+let afterDate = try Vocabulary.monologueDatabase.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+check(try Data(contentsOf: Vocabulary.monologueDatabase) == before && afterDate == beforeDate,
+  "33. Monologue's database is unchanged")
+let fixedText = Vocabulary.apply("check zor bee um in the blue harbor build, glimmer box, muse, zorbiumish", vocab)
+check(fixedText == "check Zorbium in the Blue Harbor build, GlimmerBox, muse, zorbiumish",
+  "34. replacements and casing apply to whole words only (\(fixedText))")
+try run("/usr/bin/sqlite3", [Vocabulary.monologueDatabase.path,
+  "insert into dictionaryWords values ('6','grok bot','Grokbot','manual',6)"])
+try fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: Vocabulary.monologueDatabase.path)
+vocab = Vocabulary.current()
+check(vocab.contains { $0.text == "grok bot" }, "35. a change in Monologue is picked up on the next transcription")
+let many = (0..<500).map { Vocabulary.Entry(text: "Term\($0)") }
+let terms = Vocabulary.keyterms(many)
+check(terms.count < 500 && terms.first == "Term499", "36. keyterms stay within the token budget, newest first (\(terms.count))")
+
+print("Scenario: a screenshot crops exactly the dragged area of the frozen screen")
+// A 200x100-pixel "screen" at 2x scale (100x50 points): red top-left quadrant, blue elsewhere.
+let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 50, width: 100, height: 50))
+let screenImage = ctx.makeImage()!
+// The top-left quadrant in view points (origin bottom-left): x 0-50, y 25-50.
+let shotFile = Screenshot.save(screenImage, crop: NSRect(x: 0, y: 25, width: 50, height: 25),
+  pointSize: NSSize(width: 100, height: 50), into: Store.root)
+let shot = shotFile.flatMap { NSBitmapImageRep(data: try! Data(contentsOf: $0)) }
+check(shot?.pixelsWide == 100 && shot?.pixelsHigh == 50, "37. the crop is the dragged size in pixels")
+let corners = [(0, 0), (99, 0), (0, 49), (99, 49)].compactMap { shot?.colorAt(x: $0.0, y: $0.1) }
+check(corners.count == 4 && corners.allSatisfy { $0.redComponent > 0.9 && $0.blueComponent < 0.1 },
+  "38. every corner of the crop is inside the red quadrant")
+check(shotFile?.lastPathComponent == "shot-1.png", "39. screenshots are numbered shot-N.png")
+
+try? FileManager.default.removeItem(at: Store.root)
+print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
+exit(failures == 0 ? 0 : 1)

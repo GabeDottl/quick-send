@@ -1,0 +1,787 @@
+// T3 Quick Send: global hotkeys that message T3 threads without leaving the current app.
+//   Control+Shift+Space  floating text box; Enter sends to the text target.
+//   Control+Space        voice: press to record, press again (or ✓) to send; X or Escape cancels.
+// Both can attach screenshots. Every message is saved under Store.root before it is sent, and
+// the menu bar icon retries, copies or reveals any of them.
+// Hotkeys use Carbon RegisterEventHotKey, so no Accessibility permission. Voice needs Microphone
+// and screenshots need Screen Recording. Transcription: see Speech.swift.
+//
+// Settings: Config.swift and config.example.json.
+import AVFoundation
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+/// The thread a hotkey sends to: "last" means the thread last viewed in T3.
+func target(for kind: Kind) throws -> String {
+  let value = kind == .text ? Config.current.textTarget : Config.current.voiceTarget
+  return value == "last" ? try T3.lastVisitedThread() : value
+}
+
+// MARK: Delivery
+
+let deliveryQueue = DispatchQueue(label: "quick-send.delivery")
+
+/// Takes a saved message as far as it can go: transcribe if needed, resolve the target, send.
+/// Every step is written to meta.json first, so a failure leaves a retryable record.
+/// `engine` overrides the selected speech engine for this one delivery.
+func deliver(_ recording: Recording, engine: String? = nil) {
+  deliveryQueue.async {
+    var recording = recording
+    func fail(_ step: Meta.Step, _ error: Error) {
+      recording.meta.status = .failed
+      recording.meta.failedStep = step
+      recording.meta.error = error.localizedDescription
+      try? recording.save()
+      log("\(recording.id) failed at \(step): \(error.localizedDescription)")
+      DispatchQueue.main.async {
+        NSSound(named: "Basso")?.play()
+        let to = recording.meta.targetTitle.map { " to \($0)" } ?? ""
+        Toast.show(
+          "Not sent\(to): \(error.localizedDescription)\nSaved. Retry from Dictations in the usage bar.",
+          isError: true)
+        history.refresh()
+      }
+    }
+
+    if recording.meta.transcript == nil, recording.hasAudio {
+      do { try recording.transcribe(engine: engine) } catch { return fail(.transcribe, error) }
+    }
+    do {
+      let kind = Kind(rawValue: recording.meta.kind) ?? .voice
+      let threadId = try recording.meta.target ?? target(for: kind)
+      recording.meta.target = threadId
+      recording.meta.targetTitle = T3.title(of: threadId)
+      try? recording.save()
+      let images = recording.imageFiles.map { T3.Image(file: $0, mimeType: "image/png") }
+      try T3.send(messageText(recording), images: images, to: threadId)
+      recording.meta.status = .sent
+      recording.meta.sentAt = Date()
+      recording.meta.failedStep = nil
+      recording.meta.error = nil
+      try? recording.save()
+      DispatchQueue.main.async {
+        let images = recording.meta.images.count
+        let extra = images == 0 ? "" : " with \(images) screenshot\(images == 1 ? "" : "s")"
+        Toast.show("Sent to \(recording.meta.targetTitle ?? threadId)\(extra)")
+        history.refresh()
+      }
+    } catch {
+      fail(.send, error)
+    }
+  }
+}
+
+/// Retry from the history: transcribe and save for review, so the card can offer Send.
+func transcribeOnly(_ recording: Recording, engine: String? = nil) {
+  deliveryQueue.async {
+    var recording = recording
+    do {
+      try recording.transcribe(engine: engine)
+      DispatchQueue.main.async {
+        Toast.show("Transcribed. Review it, then Send.")
+        history.refresh()
+      }
+    } catch {
+      recording.meta.status = .failed
+      recording.meta.failedStep = .transcribe
+      recording.meta.error = error.localizedDescription
+      try? recording.save()
+      log("\(recording.id) failed at transcribe: \(error.localizedDescription)")
+      DispatchQueue.main.async {
+        Toast.show("Transcription failed: \(error.localizedDescription)", isError: true)
+        history.refresh()
+      }
+    }
+  }
+}
+
+/// Voice messages lead with a tag so the receiving agent reads the transcript as speech, which
+/// can be garbled, while still taking it as the user's own request. Typed messages go as typed.
+func messageText(_ recording: Recording) -> String {
+  let transcript = recording.meta.transcript ?? ""
+  guard recording.meta.kind == Kind.voice.rawValue else { return transcript }
+  var parts = ["Voice dictation via Quick Send"]
+  if let duration = recording.meta.duration {
+    let seconds = Int(duration.rounded())
+    parts.append("\(seconds / 60):\(String(format: "%02d", seconds % 60))")
+  }
+  let images = recording.meta.images.count
+  if images > 0 { parts.append("\(images) image\(images == 1 ? "" : "s")") }
+  return "[\(parts.joined(separator: " · "))]\n\n\(transcript)"
+}
+
+// MARK: Hotkeys
+
+var hotKeyActions: [UInt32: () -> Void] = [:]
+
+@discardableResult
+func registerHotKey(_ id: UInt32, key: Int, modifiers: Int, action: @escaping () -> Void)
+  -> EventHotKeyRef?
+{
+  var ref: EventHotKeyRef?
+  let status = RegisterEventHotKey(
+    UInt32(key), UInt32(modifiers), EventHotKeyID(signature: 0x5433_5153, id: id),
+    GetApplicationEventTarget(), 0, &ref)
+  guard status == noErr else {
+    log("hotkey \(id) is taken by another app (OSStatus \(status))")
+    return nil
+  }
+  hotKeyActions[id] = action
+  return ref
+}
+
+func unregisterHotKey(_ id: UInt32, _ ref: inout EventHotKeyRef?) {
+  if let ref { UnregisterEventHotKey(ref) }
+  ref = nil
+  hotKeyActions[id] = nil
+}
+
+func installHotKeyHandler() {
+  var eventType = EventTypeSpec(
+    eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+  InstallEventHandler(
+    GetApplicationEventTarget(),
+    { _, event, _ in
+      var id = EventHotKeyID()
+      GetEventParameter(
+        event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+        MemoryLayout<EventHotKeyID>.size, nil, &id)
+      if let action = hotKeyActions[id.id] { DispatchQueue.main.async(execute: action) }
+      return noErr
+    }, 1, &eventType, nil, nil)
+}
+
+// MARK: Screenshots
+
+struct Thumbnails: View {
+  let files: [URL]
+  let remove: (URL) -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ForEach(files, id: \.self) { file in
+        ZStack(alignment: .topTrailing) {
+          Image(nsImage: NSImage(contentsOf: file) ?? NSImage())
+            .resizable()
+            .aspectRatio(contentMode: .fill)
+            .frame(width: 52, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+          Button(action: { remove(file) }) {
+            Image(systemName: "xmark")
+              .font(.system(size: 7, weight: .bold))
+              .foregroundColor(.white)
+              .frame(width: 15, height: 15)
+              .background(Circle().fill(Color(white: 0.2)))
+              .overlay(Circle().stroke(Color(white: 0.4), lineWidth: 1))
+          }
+          .buttonStyle(.plain)
+          .offset(x: 5, y: -5)
+        }
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(Capsule().fill(Color(white: 0.11)))
+    .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
+  }
+}
+
+func circleButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+  Button(action: action) {
+    Image(systemName: symbol)
+      .font(.system(size: 12, weight: .semibold))
+      .foregroundColor(.white)
+      .frame(width: 30, height: 30)
+      .background(Circle().fill(Color(white: 0.24)))
+  }
+  .buttonStyle(.plain)
+  .help(help)
+}
+
+// MARK: Toast
+
+/// A short non-activating note near the bottom of the screen, naming where a message went.
+enum Toast {
+  private static var panel: NSPanel?
+  private static var hideWork: DispatchWorkItem?
+
+  /// `action` adds a button (and keeps the toast up longer); clicking it also hides the toast.
+  static func show(
+    _ text: String, isError: Bool = false, action: (String, () -> Void)? = nil
+  ) {
+    panel?.orderOut(nil)
+    let label = HStack(spacing: 12) {
+      Text(text)
+        .font(.system(size: 13, weight: .medium))
+        .foregroundColor(.white)
+        .multilineTextAlignment(.center)
+      if let (title, run) = action {
+        Button {
+          Toast.panel?.orderOut(nil)
+          run()
+        } label: {
+          Text(title).font(.system(size: 13, weight: .semibold))
+            .foregroundColor(Color(red: 0.45, green: 0.8, blue: 1))
+        }
+        .buttonStyle(.plain)
+      }
+    }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 10)
+      .background(
+        RoundedRectangle(cornerRadius: 12)
+          .fill(isError ? Color(red: 0.55, green: 0.12, blue: 0.12) : Color(white: 0.11))
+      )
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(white: 0.3), lineWidth: 1))
+      .frame(maxWidth: 520)
+      .padding(6)
+    let view = NSHostingView(rootView: label)
+    view.setFrameSize(view.fittingSize)
+    let panel = NSPanel(
+      contentRect: NSRect(origin: .zero, size: view.fittingSize),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.contentView = view
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.level = .statusBar
+    panel.ignoresMouseEvents = action == nil
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    let area = activeScreen().visibleFrame
+    panel.setFrameOrigin(NSPoint(x: area.midX - panel.frame.width / 2, y: area.minY + 100))
+    panel.orderFrontRegardless()
+    self.panel = panel
+    hideWork?.cancel()
+    let work = DispatchWorkItem { panel.orderOut(nil) }
+    hideWork = work
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + (isError || action != nil ? 6 : 2.5), execute: work)
+  }
+}
+
+func activeScreen() -> NSScreen {
+  let mouse = NSEvent.mouseLocation
+  return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
+}
+
+// MARK: Text box
+
+final class Panel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override func cancelOperation(_ sender: Any?) { orderOut(nil) }  // Escape
+}
+
+final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
+  let panel = Panel(
+    contentRect: NSRect(x: 0, y: 0, width: 640, height: 56),
+    styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView], backing: .buffered,
+    defer: false)
+  let field = NSTextField()
+  let camera = NSButton()
+  let thumbnails = NSStackView()
+  let screenshot = Screenshot()
+  /// Created on the first screenshot, so a capture is on disk before the message is sent.
+  var draft: Recording?
+
+  override init() {
+    super.init()
+    panel.titleVisibility = .hidden
+    panel.titlebarAppearsTransparent = true
+    panel.isMovableByWindowBackground = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    panel.hidesOnDeactivate = false
+    panel.delegate = self
+    for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+      panel.standardWindowButton(button)?.isHidden = true
+    }
+
+    field.font = .systemFont(ofSize: 22)
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.delegate = self
+    camera.image = NSImage(
+      systemSymbolName: "camera.fill", accessibilityDescription: "Add screenshot")
+    camera.isBordered = false
+    camera.contentTintColor = .secondaryLabelColor
+    camera.target = self
+    camera.action = #selector(takeScreenshot)
+    camera.toolTip = "Add a screenshot"
+    thumbnails.orientation = .horizontal
+    thumbnails.spacing = 6
+
+    let row = NSStackView(views: [field, camera])
+    row.orientation = .horizontal
+    let stack = NSStackView(views: [row, thumbnails])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 8
+    stack.edgeInsets = NSEdgeInsets(top: 14, left: 18, bottom: 12, right: 14)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    let content = panel.contentView!
+    content.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      stack.topAnchor.constraint(equalTo: content.topAnchor),
+      row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
+    ])
+  }
+
+  func show() {
+    let title = (try? target(for: .text)).flatMap(T3.title(of:)) ?? "T3"
+    field.placeholderString = "Message \(title)"
+    layoutThumbnails()
+    if let screen = NSScreen.main?.visibleFrame {
+      panel.setFrameOrigin(NSPoint(x: screen.midX - 320, y: screen.minY + screen.height * 0.68))
+    }
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeFirstResponder(field)
+    field.currentEditor()?.moveToEndOfDocument(nil)
+  }
+
+  func toggle() { panel.isVisible ? panel.orderOut(nil) : show() }
+
+  func windowDidResignKey(_ notification: Notification) {
+    if !screenshot.isCapturing { panel.orderOut(nil) }
+  }
+
+  @objc func takeScreenshot() {
+    guard let draft = draft ?? (try? Store.create(status: .recording, kind: .text)) else { return }
+    self.draft = draft
+    panel.orderOut(nil)
+    screenshot.capture(into: draft.folder) { [self] file in
+      if let file {
+        self.draft?.meta.images.append(file.lastPathComponent)
+        try? self.draft?.save()
+      }
+      show()
+    }
+  }
+
+  private func layoutThumbnails() {
+    thumbnails.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    for file in draft?.imageFiles ?? [] {
+      let button = NSButton(
+        image: NSImage(contentsOf: file) ?? NSImage(), target: self,
+        action: #selector(removeThumbnail(_:)))
+      button.imageScaling = .scaleProportionallyUpOrDown
+      button.isBordered = false
+      button.toolTip = "Click to remove"
+      button.identifier = NSUserInterfaceItemIdentifier(file.lastPathComponent)
+      button.widthAnchor.constraint(equalToConstant: 60).isActive = true
+      button.heightAnchor.constraint(equalToConstant: 40).isActive = true
+      thumbnails.addArrangedSubview(button)
+    }
+    let hasShots = !(draft?.meta.images.isEmpty ?? true)
+    thumbnails.isHidden = !hasShots
+    panel.setContentSize(NSSize(width: 640, height: hasShots ? 108 : 56))
+  }
+
+  @objc func removeThumbnail(_ sender: NSButton) {
+    guard let name = sender.identifier?.rawValue, var draft else { return }
+    draft.meta.images.removeAll { $0 == name }
+    try? FileManager.default.removeItem(at: draft.folder.appendingPathComponent(name))
+    try? draft.save()
+    self.draft = draft
+    layoutThumbnails()
+  }
+
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+    guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+    let message = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !message.isEmpty || !(draft?.meta.images.isEmpty ?? true) else { return true }
+    guard var recording = draft ?? (try? Store.create(status: .recording, kind: .text)) else {
+      NSSound(named: "Basso")?.play()
+      return true
+    }
+    recording.meta.transcript = message
+    recording.meta.status = .transcribed
+    try? recording.save()
+    draft = nil
+    field.stringValue = ""
+    panel.orderOut(nil)
+    deliver(recording)
+    return true
+  }
+}
+
+// MARK: Voice
+
+final class PillModel: ObservableObject {
+  static let barCount = 28
+  @Published var bars = [CGFloat](repeating: 0, count: barCount)
+  @Published var shots: [URL] = []
+  @Published var error: String?
+
+  func reset() {
+    bars = [CGFloat](repeating: 0, count: Self.barCount)
+    shots = []
+    error = nil
+  }
+}
+
+struct PillView: View {
+  @ObservedObject var model: PillModel
+  let cancel: () -> Void
+  let screenshot: () -> Void
+  let finish: () -> Void
+  let remove: (URL) -> Void
+
+  var body: some View {
+    VStack(spacing: 6) {
+      if let error = model.error {
+        Text(error)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundColor(.white)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+          .background(Capsule().fill(Color(red: 0.6, green: 0.13, blue: 0.13)))
+      }
+      if !model.shots.isEmpty { Thumbnails(files: model.shots, remove: remove) }
+      HStack(spacing: 8) {
+        HStack(spacing: 10) {
+          circleButton("xmark", help: "Cancel (Escape)", action: cancel)
+          HStack(spacing: 2) {
+            ForEach(model.bars.indices, id: \.self) { i in
+              Capsule()
+                .fill(Color(red: 0.35, green: 0.8, blue: 0.95))
+                .frame(width: 2, height: 3 + model.bars[i] * 20)
+            }
+          }
+          .frame(width: 112, height: 24)
+          .animation(.linear(duration: 0.08), value: model.bars)
+          circleButton("checkmark", help: "Send (Control+Space)", action: finish)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 44)
+        .background(Capsule().fill(Color(white: 0.11)))
+        .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
+        Button(action: screenshot) {
+          Image(systemName: "camera.fill")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(.white)
+            .frame(width: 36, height: 36)
+            .background(Circle().fill(Color(white: 0.11)))
+            .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("Add a screenshot")
+      }
+    }
+    .padding(6)
+  }
+}
+
+/// Counts what the mic delivers, read by the start-up health check.
+final class MicHealth {
+  private let lock = NSLock()
+  private var buffers = 0
+  private var peak: Float = 0
+
+  func record(_ value: Float) {
+    lock.lock()
+    buffers += 1
+    peak = max(peak, value)
+    lock.unlock()
+  }
+
+  func reset() {
+    lock.lock()
+    buffers = 0
+    peak = 0
+    lock.unlock()
+  }
+
+  /// nil when audio is arriving; otherwise what is wrong, in words for the pill.
+  func problem() -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    if buffers == 0 { return "No audio is arriving from the microphone." }
+    if peak < 0.000_5 { return "The microphone is sending silence. Check the input device." }
+    return nil
+  }
+}
+
+final class Voice {
+  let model = PillModel()
+  let screenshot = Screenshot()
+  private let engine = AVAudioEngine()
+  private let health = MicHealth()
+  private var writer: WAVWriter?
+  private var recording: Recording?
+  private var escapeHotKey: EventHotKeyRef?
+  private var hostingView: NSHostingView<PillView>?
+
+  private lazy var pill: NSPanel = {
+    let view = NSHostingView(
+      rootView: PillView(
+        model: model, cancel: { [unowned self] in cancel() },
+        screenshot: { [unowned self] in takeScreenshot() },
+        finish: { [unowned self] in finish() },
+        remove: { [unowned self] in removeShot($0) }))
+    hostingView = view
+    let panel = NSPanel(
+      contentRect: NSRect(origin: .zero, size: view.fittingSize),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.contentView = view
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    panel.isMovableByWindowBackground = true
+    return panel
+  }()
+
+  var isRecording: Bool { recording != nil }
+
+  func toggle() { isRecording ? finish() : start() }
+
+  func start() {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: break
+    case .notDetermined:
+      // Recording starts on the next press, not when the prompt is answered.
+      AVCaptureDevice.requestAccess(for: .audio) { log($0 ? "Microphone granted" : "Microphone denied") }
+      return
+    default:
+      NSSound(named: "Basso")?.play()
+      Toast.show(
+        "Microphone is off for T3 Quick Send.\nTurn it on in System Settings > Privacy & Security > Microphone.",
+        isError: true)
+      return
+    }
+    let recording: Recording
+    let writer: WAVWriter
+    do {
+      recording = try Store.create(status: .recording, kind: .voice)
+      writer = try WAVWriter(recording.audio)
+    } catch {
+      log("could not create a recording: \(error)")
+      NSSound(named: "Basso")?.play()
+      Toast.show("Could not save a recording: \(error.localizedDescription)", isError: true)
+      return
+    }
+    Microphones.apply(to: engine)
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    let target = AVAudioFormat(
+      commonFormat: .pcmFormatInt16, sampleRate: Double(WAVWriter.sampleRate), channels: 1,
+      interleaved: true)!
+    guard format.sampleRate > 0, let converter = AVAudioConverter(from: format, to: target) else {
+      writer.close()
+      fail(recording, "No microphone input is available.")
+      return
+    }
+    health.reset()
+    input.removeTap(onBus: 0)
+    input.installTap(onBus: 0, bufferSize: 4096, format: format) { [model, health] buffer, _ in
+      let level = Voice.level(buffer)
+      health.record(level.peak)
+      DispatchQueue.main.async {
+        model.bars.removeFirst()
+        model.bars.append(level.bar)
+      }
+      let capacity =
+        AVAudioFrameCount(Double(buffer.frameLength) * target.sampleRate / format.sampleRate) + 32
+      guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+      var fed = false
+      var error: NSError?
+      converter.convert(to: out, error: &error) { _, status in
+        if fed {
+          status.pointee = .noDataNow
+          return nil
+        }
+        fed = true
+        status.pointee = .haveData
+        return buffer
+      }
+      if let samples = out.int16ChannelData?[0] {
+        writer.append(UnsafeBufferPointer(start: samples, count: Int(out.frameLength)))
+      }
+    }
+    do {
+      try engine.start()
+    } catch {
+      input.removeTap(onBus: 0)
+      writer.close()
+      fail(recording, "The microphone did not start: \(error.localizedDescription)")
+      return
+    }
+    self.recording = recording
+    self.writer = writer
+    registerEscape()
+    model.reset()
+    showPill()
+    NSSound(named: "Tink")?.play()
+    log("recording \(recording.id)")
+
+    // Fail loud within a second if the mic delivers nothing, so he does not talk into a void.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+      guard self.recording?.folder == recording.folder, let problem = health.problem() else {
+        return
+      }
+      log("health check failed: \(problem)")
+      model.error = problem
+      NSSound(named: "Basso")?.play()
+      resizePill()
+    }
+  }
+
+  /// RMS for the waveform bar (speech sits around -50 to -10 dBFS) and the buffer's peak sample.
+  static func level(_ buffer: AVAudioPCMBuffer) -> (bar: CGFloat, peak: Float) {
+    guard let samples = buffer.floatChannelData?[0] else { return (0, 0) }
+    let count = Int(buffer.frameLength)
+    var sum: Float = 0
+    var peak: Float = 0
+    for i in 0..<count {
+      sum += samples[i] * samples[i]
+      peak = max(peak, abs(samples[i]))
+    }
+    let rms = sqrt(sum / Float(max(count, 1)))
+    return (CGFloat(min(max((20 * log10(max(rms, 1e-6)) + 50) / 40, 0), 1)), peak)
+  }
+
+  private func fail(_ recording: Recording, _ message: String) {
+    var recording = recording
+    recording.meta.status = .failed
+    recording.meta.failedStep = .transcribe
+    recording.meta.error = message
+    try? recording.save()
+    log(message)
+    NSSound(named: "Basso")?.play()
+    Toast.show(message, isError: true)
+  }
+
+  private func registerEscape() {
+    escapeHotKey = registerHotKey(3, key: kVK_Escape, modifiers: 0) { [unowned self] in cancel() }
+  }
+
+  /// Stops audio and closes the WAV; returns the recording with its screenshots listed.
+  private func stop() -> Recording? {
+    screenshot.stop()
+    engine.inputNode.removeTap(onBus: 0)
+    engine.stop()
+    let duration = writer?.close()
+    writer = nil
+    unregisterHotKey(3, &escapeHotKey)
+    pill.orderOut(nil)
+    defer { recording = nil }
+    guard var recording else { return nil }
+    recording.meta.images = model.shots.map(\.lastPathComponent)
+    recording.meta.duration = duration
+    return recording
+  }
+
+  /// Cancelling keeps the files, marked cancelled, so a stray Escape can still be recovered.
+  func cancel() {
+    guard var recording = stop() else { return }
+    recording.meta.status = .cancelled
+    // Remember the thread in view, so a later Recover sends where it would have gone.
+    recording.meta.target = try? target(for: .voice)
+    try? recording.save()
+    NSSound(named: "Bottle")?.play()
+    log("cancelled \(recording.id)")
+    history.refresh()
+    Toast.show("Canceled, saved to Dictations", action: ("Recover", { history.showMenu() }))
+  }
+
+  func finish() {
+    guard var recording = stop() else { return }
+    recording.meta.status = .recorded
+    // The target is the thread in view now, not whenever transcription ends.
+    recording.meta.target = try? target(for: .voice)
+    try? recording.save()
+    NSSound(named: "Pop")?.play()
+    deliver(recording)
+  }
+
+  private func takeScreenshot() {
+    guard let folder = recording?.folder, !screenshot.isCapturing else { return }
+    // Escape belongs to the screenshot picker while it is open.
+    unregisterHotKey(3, &escapeHotKey)
+    pill.orderOut(nil)
+    screenshot.capture(into: folder) { [self] file in
+      guard isRecording else { return }
+      if let file {
+        model.shots.append(file)
+        recording?.meta.images = model.shots.map(\.lastPathComponent)
+        try? recording?.save()
+      }
+      registerEscape()
+      showPill()
+    }
+  }
+
+  private func removeShot(_ file: URL) {
+    model.shots.removeAll { $0 == file }
+    try? FileManager.default.removeItem(at: file)
+    recording?.meta.images = model.shots.map(\.lastPathComponent)
+    try? recording?.save()
+    resizePill()
+  }
+
+  private func showPill() {
+    resizePill()
+    pill.orderFrontRegardless()
+  }
+
+  /// Keeps the pill's bottom edge in place as thumbnails or an error grow it upward.
+  private func resizePill() {
+    DispatchQueue.main.async { [self] in
+      let size = hostingView?.fittingSize ?? pill.frame.size
+      let area = activeScreen().visibleFrame
+      pill.setFrame(
+        NSRect(
+          x: area.midX - size.width / 2, y: area.minY + 40, width: size.width,
+          height: size.height),
+        display: true)
+    }
+  }
+}
+
+// MARK: Main
+
+// `T3 Quick Send transcribe <wav>` prints a transcript with the configured engine and exits,
+// so engines can be tested without the live app sending or toasting anything.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "transcribe" {
+  do {
+    let result = try Speech.transcribe(URL(fileURLWithPath: CommandLine.arguments[2]))
+    print("[\(result.engine)\(result.fallback ? ", fallback" : "")] \(result.text)")
+    exit(0)
+  } catch {
+    FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+    exit(1)
+  }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+Store.purge()
+let recovered = Store.recoverInterrupted()
+let textBox = TextBox()
+let voice = Voice()
+let history = History()
+listenForUsageBar()
+if !recovered.isEmpty {
+  Toast.show(
+    "Recovered \(recovered.count) interrupted recording\(recovered.count == 1 ? "" : "s").\nRetry from Dictations in the usage bar.",
+    isError: true)
+}
+
+installHotKeyHandler()
+let textKey = registerHotKey(1, key: kVK_Space, modifiers: controlKey | shiftKey) {
+  textBox.toggle()
+}
+let voiceKey = registerHotKey(2, key: kVK_Space, modifiers: controlKey) { voice.toggle() }
+guard textKey != nil || voiceKey != nil else {
+  log("no hotkey could be registered; exiting")
+  exit(1)
+}
+log(
+  "listening: text Control+Shift+Space \(textKey == nil ? "TAKEN" : "ok"), voice Control+Space \(voiceKey == nil ? "TAKEN" : "ok")"
+)
+app.run()

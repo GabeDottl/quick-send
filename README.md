@@ -1,0 +1,142 @@
+# T3 Quick Send
+
+Message your [T3 Code](https://t3.codes) threads from any app on your Mac. Press a hotkey, type or talk, add screenshots, and the message lands in a T3 thread as your own message.
+
+Every message is saved to disk before it is sent, so a crash, a failed transcription or a stopped T3 server leaves it ready to retry.
+
+![The recording pill: cancel, live waveform, send, and the camera button](docs/pill.png)
+
+## First-time setup
+
+1. **Install the tools.** You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and T3 Code, installed and running.
+2. **Build and install.** Clone this repository and run `./install.sh` in it. The first run creates `~/Library/Application Support/T3 Quick Send/config.json` from `config.example.json`.
+3. **Get a Deepgram key (recommended).** [Deepgram](https://deepgram.com) is the default engine and the most accurate one here.
+   - Sign up at [console.deepgram.com](https://console.deepgram.com) and create an API key.
+   - New accounts get a $200 credit. It does not expire, needs no card, and covers about 700 hours of Nova-3 ([pricing](https://deepgram.com/pricing)).
+   - Copy the key, then save it: `(umask 077; pbpaste > "$HOME/Library/Application Support/T3 Quick Send/deepgram-api-key")`. Setting `DEEPGRAM_API_KEY` in the environment works too.
+   - To skip this, set `"speechEngine": "apple"`: Apple Speech is free and runs offline, but it gets names and jargon wrong more often.
+4. **Pick targets.** Both hotkeys send to the thread you last viewed in T3. To always send to one thread instead, see [Targets](#targets).
+5. **Run `./install.sh` again** if you edited the config.
+6. **Grant permissions** when macOS asks:
+   - Microphone, on your first Control+Space
+   - Screen Recording, on your first screenshot
+   - Accessibility is not needed.
+7. **Test it.**
+   - Open a T3 thread, press Control+Space, say a sentence, press Control+Space again.
+   - A toast reads "Sent to <thread>", and the message appears in that thread.
+   - If not, see [Troubleshooting](#troubleshooting).
+
+## Hotkeys
+
+| Keys | What happens |
+|---|---|
+| Control+Shift+Space | A floating text box opens. Enter sends the text to the text target. |
+| Control+Space | Recording starts. Press again, or click ✓, to transcribe and send to the voice target. |
+| Escape, or X | Cancels a recording. The audio is kept, so you can recover it. |
+| Camera button | The display under the pointer freezes. Drag an area on the still picture, or click once for the whole display. Escape cancels. The app behind gets no clicks or keys while you select, and gets focus back afterwards. Click a thumbnail to remove it. |
+
+Voice messages start with a line like `[Voice dictation via Quick Send · 0:42 · 2 images]`, so the agent knows the text was spoken and may hold transcription errors. Typed messages are sent unchanged.
+
+## Targets
+
+Each hotkey has its own target in `config.json` (`textTarget`, `voiceTarget`):
+
+- `"last"`, the default: the thread you last viewed in T3, read from T3's local database.
+- A thread id: always that thread.
+
+To find a thread id, list recent threads:
+
+```sh
+sqlite3 "file:$HOME/.t3/userdata/statev2.sqlite?mode=ro" \
+  "select thread_id, title from orchestration_v2_projection_threads
+   where archived_at is null and deleted_at is null order by updated_at desc limit 20"
+```
+
+## Speech engines
+
+| Engine | Notes |
+|---|---|
+| `deepgram` (default) | Deepgram Nova-3 with punctuation, smart formatting, and your dictionary as keyterm hints. English. |
+| `apple` | T3 Code's bundled on-device Apple Speech helper. Free and offline, but less accurate. English (US). |
+| `command` | Any executable set in `speechCommand`. It gets the audio file path and must print `{"value": "<transcript>"}`. |
+
+If `deepgram` or `command` fails (offline, out of credit, bad key), Apple Speech runs instead and the card says "Apple (fallback)". Without the Apple helper there is no fallback.
+
+The Deepgram key comes from `DEEPGRAM_API_KEY`, else from the file in `deepgramKeyFile`, which holds the key alone or a `DEEPGRAM_API_KEY=...` line. Keys never go in `config.json`.
+
+To test an engine without sending anything:
+
+```sh
+"$HOME/Applications/T3 Quick Send.app/Contents/MacOS/t3-quick-send" transcribe some.wav
+```
+
+## Dictionary
+
+One vocabulary serves every engine. Sources:
+
+- **Your entries** in `<dataFolder>/dictionary-extra.json`: a list of `{"text": "...", "replacement": "..."}`.
+  - No replacement: a word to recognize, such as a product name.
+  - With a replacement: write the replacement whenever the text is heard.
+- **Monologue's dictionary**, if you use [Monologue](https://www.monologue.to) and `monologueSync` is true. Quick Send reads a copy of Monologue's database, never writes to it, and picks up changes before the next transcription. Your entries win for the same text.
+
+Words go to Deepgram as keyterm hints, kept under its 500-token limit. Replacements run on every engine's output, and words with unusual capitals (such as "OpenAI") get their casing restored. The merged list is written to `<dataFolder>/dictionary.json`.
+
+## Recordings and recovery
+
+<img src="docs/dictations.png" width="400" alt="The Dictations list: a transcript ready to Send, and a cancelled recording with Retry">
+
+Each message is a folder in `<dataFolder>/recordings/<timestamp>/`, holding `audio.wav`, any screenshots and `meta.json` (status, target, transcript, engine). Audio reaches the disk every second while you talk, and a recording cut off by a crash is repaired at the next launch. At each launch, folders older than 30 days are deleted, unsent ones included.
+
+The waveform icon in the menu bar opens this list. It shows a badge while a failed or unsent message from the last day exists; cancelled ones do not badge. The list's footer picks the microphone and the speech engine.
+
+- **↻ Retry** transcribes again and sends nothing. Read the result, then **↑ Send**.
+- Hover a card for its icons: copy, ✎ edit the transcript, ↻ transcribe again, play, and ⋯ for Retry with a specific engine, Send to another thread, and Reveal in Finder.
+- After a cancel, the toast's **Recover** button opens the list.
+
+Other apps can drive these actions by posting the distributed notification `<bundleId>.deliver`. Its `userInfo`:
+
+- `folder`: the recording's folder, directly inside `<dataFolder>/recordings`.
+- `action`: `transcribe` or `send`. Without it, `target` (a thread id) sends, `engine` transcribes, and neither runs the card's main button.
+
+## Configuration
+
+`~/Library/Application Support/T3 Quick Send/config.json`. Every key is optional. Run `./install.sh` after editing to restart the app. See [config.example.json](config.example.json).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `textTarget`, `voiceTarget` | `"last"` | `"last"` or a thread id |
+| `speechEngine` | `"deepgram"` | `deepgram`, `apple` or `command`. The engine picker writes this. |
+| `deepgramModel` | `"nova-3"` | Any Deepgram pre-recorded model |
+| `deepgramKeyFile` | `~/Library/Application Support/T3 Quick Send/deepgram-api-key` | Where to read the key |
+| `speechCommand` | none | Executable for the `command` engine |
+| `appleSpeechHelper` | `/Applications/T3 Code (Beta).app/Contents/Resources/apple-speech/t3-apple-speech` | Change it if your T3 Code app has another name |
+| `t3Origin` | `http://127.0.0.1:3773` | The T3 server |
+| `t3Database` | `~/.t3/userdata/statev2.sqlite` | T3's database, opened read-only |
+| `dataFolder` | `~/Library/Application Support/T3 Quick Send` | Recordings and dictionary files |
+| `monologueSync` | `true` | Merge Monologue's dictionary |
+| `bundleId` | `com.example.t3-quick-send` | App bundle id and LaunchAgent label, used by `install.sh` |
+
+## What it needs from T3 Code
+
+1. **The T3 server** at `t3Origin`. Messages go through its WebSocket RPC: `attachments.createUploadUrl` for images, then `orchestration.dispatchCommand`.
+2. **The `t3` CLI** at `~/.local/bin/t3`, run once to issue a long-lived token with the `orchestration:read` and `orchestration:operate` scopes. The token is stored with mode 0600 in `~/Library/Application Support/T3 Quick Send/token`.
+3. **T3's database**, opened read-only for the last viewed thread, recent threads and titles.
+4. **The Apple Speech helper** in the T3 Code app, for the `apple` engine and the fallback.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| A hotkey does nothing | Check `~/Library/Logs/t3-quick-send.log` for `listening: ... ok`. Another app may own the shortcut. |
+| macOS asks for permissions after every rebuild | `install.sh` signs ad hoc without an Apple Development certificate, and each build then looks new to macOS. Add a certificate in Xcode. |
+| "could not reach T3" | Start T3 Code, or set `t3Origin`. The message is saved; Send it from the menu. |
+| "no visited T3 thread found" | Open a thread in T3 once, or set the target to a thread id. |
+| Every transcript says "Apple (fallback)" | The Deepgram key is missing or rejected. Check `deepgramKeyFile` and the log. |
+| Names come out wrong | Add them to `dictionary-extra.json` or to Monologue's dictionary. |
+| A 401 from T3 | Quick Send re-issues its token once. If that fails, check that `t3` runs in a terminal. |
+
+Run `tests/run.sh` for the storage, speech, dictionary and capture tests.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

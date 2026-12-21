@@ -1,0 +1,14 @@
+{
+  "textTarget": "last",
+  "voiceTarget": "last",
+  "speechEngine": "deepgram",
+  "deepgramModel": "nova-3",
+  "deepgramKeyFile": "~/Library/Application Support/T3 Quick Send/deepgram-api-key",
+  "speechCommand": null,
+  "appleSpeechHelper": "/Applications/T3 Code (Beta).app/Contents/Resources/apple-speech/t3-apple-speech",
+  "t3Origin": "http://127.0.0.1:3773",
+  "t3Database": "~/.t3/userdata/statev2.sqlite",
+  "dataFolder": "~/Library/Application Support/T3 Quick Send",
+  "monologueSync": true,
+  "bundleId": "com.example.t3-quick-send"
+}
