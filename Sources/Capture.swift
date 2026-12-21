@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Carbon.HIToolbox
 
@@ -7,8 +8,16 @@ import Carbon.HIToolbox
 /// crosshair. Drag an area, click once for the whole screen; Escape or 30 s cancels.
 final class Screenshot {
   private var overlay: NSWindow?
-  private var crosshair: Process?
-  var isCapturing: Bool { overlay != nil || crosshair != nil }
+  /// macOS's own picker or recording, while it runs.
+  private var picker: Process?
+  var isCapturing: Bool { overlay != nil || picker != nil }
+
+  /// A video clip of part of the screen, through macOS's own video toolbar (Command+Shift+5):
+  /// drag an area, Record, stop from the menu bar. No sound: the voice recording keeps the mic.
+  func record(into folder: URL, completion: @escaping (URL?) -> Void) {
+    guard !isCapturing else { return }
+    launch(["-i", "-U", "-J", "video", "-x"], file: Self.nextFile(in: folder, prefix: "clip", ext: "mov"), completion)
+  }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard !isCapturing else { return }
@@ -58,41 +67,56 @@ final class Screenshot {
   static let timeout: TimeInterval = 30
   private var escape: EventHotKeyRef?
 
+  /// Interrupt, not terminate: a recording interrupted this way still saves its clip.
   func stop() {
-    crosshair?.terminate()
+    picker?.interrupt()
     (overlay?.contentView as? FreezeView)?.finish?(nil)
   }
 
   /// macOS's own selection (`screencapture -i`): drag an area, Space for a window, Escape
   /// cancels. It works over full-screen apps and needs no overlay of ours.
   private func crosshair(into folder: URL, _ completion: @escaping (URL?) -> Void) {
-    let file = Self.nextFile(in: folder)
+    launch(["-i", "-x"], file: Self.nextFile(in: folder), completion)
+  }
+
+  private func launch(_ arguments: [String], file: URL, _ completion: @escaping (URL?) -> Void) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    process.arguments = ["-i", "-x", file.path]
+    process.arguments = arguments + [file.path]
     process.terminationHandler = { _ in
       DispatchQueue.main.async {
-        self.crosshair = nil
+        self.picker = nil
         completion(FileManager.default.fileExists(atPath: file.path) ? file : nil)
       }
     }
     do {
       try process.run()
-      crosshair = process
+      picker = process
     } catch {
       log("screencapture did not start: \(error)")
       completion(nil)
     }
   }
 
-  static func nextFile(in folder: URL) -> URL {
+  static func nextFile(in folder: URL, prefix: String = "shot", ext: String = "png") -> URL {
     var index = 1
-    var file = folder.appendingPathComponent("shot-1.png")
+    var file = folder.appendingPathComponent("\(prefix)-1.\(ext)")
     while FileManager.default.fileExists(atPath: file.path) {
       index += 1
-      file = folder.appendingPathComponent("shot-\(index).png")
+      file = folder.appendingPathComponent("\(prefix)-\(index).\(ext)")
     }
     return file
+  }
+
+  static func isClip(_ file: URL) -> Bool { file.pathExtension == "mov" }
+
+  /// The first frame of a clip, or the image itself, for thumbnails.
+  static func preview(_ file: URL) -> NSImage? {
+    guard isClip(file) else { return NSImage(contentsOf: file) }
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+    generator.appliesPreferredTrackTransform = true
+    guard let frame = try? generator.copyCGImage(at: .zero, actualTime: nil) else { return nil }
+    return NSImage(cgImage: frame, size: .zero)
   }
 
   private func close() {

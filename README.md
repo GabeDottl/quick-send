@@ -34,6 +34,7 @@ Every message is saved to disk before it is sent, so a crash, a failed transcrip
 | Control+Space | Recording starts. Press again, or click ✓, to transcribe and send to the voice target. |
 | Escape, or X | Cancels a recording. The audio is kept, so you can recover it. |
 | Camera button | macOS's own crosshair: drag an area, press Space to pick a window, Escape cancels. Click a thumbnail to remove it. With `screenshotMode` set to `freeze`, the display under the pointer freezes first and you drag on the still picture; Escape or 30 seconds cancels. |
+| Video button | macOS's own screen recording toolbar: drag an area, click Record, and stop with the stop button in the menu bar. The clip has no sound; your voice is still recorded by the pill. Send while a clip records stops it and sends it. Clips reach T3 as video files the agent can open by path. |
 
 Voice messages start with a line like `[Voice dictation via Quick Send · 0:42 · 2 images]`, so the agent knows the text was spoken and may hold transcription errors. Typed messages are sent unchanged.
 

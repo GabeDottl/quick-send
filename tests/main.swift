@@ -211,6 +211,9 @@ let flat = CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8, byt
 flat.setFillColor(CGColor(gray: 0.5, alpha: 1)); flat.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
 check(Screenshot.looksBlank(flat.makeImage()!), "40. a flat gray snapshot is detected as blank (falls back to the crosshair)")
 check(!Screenshot.looksBlank(screenImage), "41. a snapshot with real content is not blank")
+let clipFile = Screenshot.nextFile(in: shotFile!.deletingLastPathComponent(), prefix: "clip", ext: "mov")
+check(clipFile.lastPathComponent == "clip-1.mov" && Screenshot.isClip(clipFile) && !Screenshot.isClip(shotFile!),
+  "42. screen recordings are clip-N.mov and told apart from screenshots")
 
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")

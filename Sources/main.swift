@@ -53,7 +53,9 @@ func deliver(_ recording: Recording, engine: String? = nil) {
       recording.meta.target = threadId
       recording.meta.targetTitle = T3.title(of: threadId)
       try? recording.save()
-      let images = recording.imageFiles.map { T3.Image(file: $0, mimeType: "image/png") }
+      let images = recording.imageFiles.map {
+        T3.Image(file: $0, mimeType: Screenshot.isClip($0) ? "video/quicktime" : "image/png")
+      }
       try T3.send(messageText(recording), images: images, to: threadId)
       recording.meta.status = .sent
       recording.meta.sentAt = Date()
@@ -61,8 +63,8 @@ func deliver(_ recording: Recording, engine: String? = nil) {
       recording.meta.error = nil
       try? recording.save()
       DispatchQueue.main.async {
-        let images = recording.meta.images.count
-        let extra = images == 0 ? "" : " with \(images) screenshot\(images == 1 ? "" : "s")"
+        let counts = attachmentCounts(recording.imageFiles)
+        let extra = counts.isEmpty ? "" : " with \(counts.joined(separator: " and "))"
         Toast.show("Sent to \(recording.meta.targetTitle ?? threadId)\(extra)")
         history.refresh()
       }
@@ -106,9 +108,15 @@ func messageText(_ recording: Recording) -> String {
     let seconds = Int(duration.rounded())
     parts.append("\(seconds / 60):\(String(format: "%02d", seconds % 60))")
   }
-  let images = recording.meta.images.count
-  if images > 0 { parts.append("\(images) image\(images == 1 ? "" : "s")") }
+  parts += attachmentCounts(recording.imageFiles)
   return "[\(parts.joined(separator: " · "))]\n\n\(transcript)"
+}
+
+/// "2 images", "1 video": what a message carries, for its tag and the Sent toast.
+func attachmentCounts(_ files: [URL]) -> [String] {
+  let clips = files.filter(Screenshot.isClip).count
+  let images = files.count - clips
+  return [(images, "image"), (clips, "video")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
 }
 
 // MARK: Screenshots
@@ -121,12 +129,18 @@ struct Thumbnails: View {
     HStack(spacing: 8) {
       ForEach(files, id: \.self) { file in
         ZStack(alignment: .topTrailing) {
-          Image(nsImage: NSImage(contentsOf: file) ?? NSImage())
+          Image(nsImage: Screenshot.preview(file) ?? NSImage())
             .resizable()
             .aspectRatio(contentMode: .fill)
             .frame(width: 52, height: 34)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
+            .overlay {
+              if Screenshot.isClip(file) {
+                Image(systemName: "play.fill").font(.system(size: 11)).foregroundColor(.white)
+                  .shadow(radius: 2)
+              }
+            }
           Button(action: { remove(file) }) {
             Image(systemName: "xmark")
               .font(.system(size: 7, weight: .bold))
@@ -145,6 +159,20 @@ struct Thumbnails: View {
     .background(Capsule().fill(Color(white: 0.11)))
     .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
   }
+}
+
+/// The round camera and video buttons beside the pill.
+func sideButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+  Button(action: action) {
+    Image(systemName: symbol)
+      .font(.system(size: 13, weight: .semibold))
+      .foregroundColor(.white)
+      .frame(width: 36, height: 36)
+      .background(Circle().fill(Color(white: 0.11)))
+      .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
+  }
+  .buttonStyle(.plain)
+  .help(help)
 }
 
 func circleButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -238,6 +266,7 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     defer: false)
   let field = NSTextField()
   let camera = NSButton()
+  let video = NSButton()
   let thumbnails = NSStackView()
   let screenshot = Screenshot()
   /// Created on the first screenshot, so a capture is on disk before the message is sent.
@@ -268,10 +297,17 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     camera.target = self
     camera.action = #selector(takeScreenshot)
     camera.toolTip = "Add a screenshot"
+    video.image = NSImage(
+      systemSymbolName: "video.fill", accessibilityDescription: "Add screen recording")
+    video.isBordered = false
+    video.contentTintColor = .secondaryLabelColor
+    video.target = self
+    video.action = #selector(takeClip)
+    video.toolTip = "Add a screen recording"
     thumbnails.orientation = .horizontal
     thumbnails.spacing = 6
 
-    let row = NSStackView(views: [field, camera])
+    let row = NSStackView(views: [field, camera, video])
     row.orientation = .horizontal
     let stack = NSStackView(views: [row, thumbnails])
     stack.orientation = .vertical
@@ -307,24 +343,30 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     if !screenshot.isCapturing { panel.orderOut(nil) }
   }
 
-  @objc func takeScreenshot() {
-    guard let draft = draft ?? (try? Store.create(status: .recording, kind: .text)) else { return }
+  @objc func takeScreenshot() { capture(clip: false) }
+  @objc func takeClip() { capture(clip: true) }
+
+  private func capture(clip: Bool) {
+    guard !screenshot.isCapturing,
+      let draft = draft ?? (try? Store.create(status: .recording, kind: .text))
+    else { return }
     self.draft = draft
     panel.orderOut(nil)
-    screenshot.capture(into: draft.folder) { [self] file in
+    let done = { [self] (file: URL?) in
       if let file {
         self.draft?.meta.images.append(file.lastPathComponent)
         try? self.draft?.save()
       }
       show()
     }
+    clip ? screenshot.record(into: draft.folder, completion: done) : screenshot.capture(into: draft.folder, completion: done)
   }
 
   private func layoutThumbnails() {
     thumbnails.arrangedSubviews.forEach { $0.removeFromSuperview() }
     for file in draft?.imageFiles ?? [] {
       let button = NSButton(
-        image: NSImage(contentsOf: file) ?? NSImage(), target: self,
+        image: Screenshot.preview(file) ?? NSImage(), target: self,
         action: #selector(removeThumbnail(_:)))
       button.imageScaling = .scaleProportionallyUpOrDown
       button.isBordered = false
@@ -386,6 +428,7 @@ struct PillView: View {
   @ObservedObject var model: PillModel
   let cancel: () -> Void
   let screenshot: () -> Void
+  let clip: () -> Void
   let finish: () -> Void
   let remove: (URL) -> Void
 
@@ -418,16 +461,8 @@ struct PillView: View {
         .frame(height: 44)
         .background(Capsule().fill(Color(white: 0.11)))
         .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
-        Button(action: screenshot) {
-          Image(systemName: "camera.fill")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundColor(.white)
-            .frame(width: 36, height: 36)
-            .background(Circle().fill(Color(white: 0.11)))
-            .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .help("Add a screenshot")
+        sideButton("camera.fill", help: "Add a screenshot", action: screenshot)
+        sideButton("video.fill", help: "Add a screen recording", action: clip)
       }
     }
     .padding(6)
@@ -478,7 +513,8 @@ final class Voice {
     let view = NSHostingView(
       rootView: PillView(
         model: model, cancel: { [unowned self] in cancel() },
-        screenshot: { [unowned self] in takeScreenshot() },
+        screenshot: { [unowned self] in capture(clip: false) },
+        clip: { [unowned self] in capture(clip: true) },
         finish: { [unowned self] in finish() },
         remove: { [unowned self] in removeShot($0) }))
     hostingView = view
@@ -649,6 +685,11 @@ final class Voice {
   }
 
   func finish() {
+    if screenshot.isCapturing {
+      finishAfterCapture = true
+      return screenshot.stop()
+    }
+    finishAfterCapture = false
     guard var recording = stop() else { return }
     recording.meta.status = .recorded
     // The target is the thread in view now, not whenever transcription ends.
@@ -658,22 +699,27 @@ final class Voice {
     deliver(recording)
   }
 
-  private func takeScreenshot() {
+  private func capture(clip: Bool) {
     guard let folder = recording?.folder, !screenshot.isCapturing else { return }
     // Escape belongs to the screenshot picker while it is open.
     unregisterHotKey(3, &escapeHotKey)
     pill.orderOut(nil)
-    screenshot.capture(into: folder) { [self] file in
+    let done = { [self] (file: URL?) in
       guard isRecording else { return }
       if let file {
         model.shots.append(file)
         recording?.meta.images = model.shots.map(\.lastPathComponent)
         try? recording?.save()
       }
+      if finishAfterCapture { return finish() }
       registerEscape()
       showPill()
     }
+    clip ? screenshot.record(into: folder, completion: done) : screenshot.capture(into: folder, completion: done)
   }
+
+  /// Set when Send is pressed while a clip records: the clip is stopped and saved, then sent.
+  private var finishAfterCapture = false
 
   private func removeShot(_ file: URL) {
     model.shots.removeAll { $0 == file }

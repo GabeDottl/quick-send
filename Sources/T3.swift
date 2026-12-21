@@ -48,21 +48,23 @@ enum T3 {
     let mimeType: String
   }
 
-  /// Uploads the images, then sends one message carrying the text and all of them.
+  /// Uploads the images and clips, then sends one message carrying the text and all of them.
   static func send(_ text: String, images: [Image] = [], to threadId: String) throws {
     try withAuthRetry {
       var attachments: [[String: Any]] = []
       for image in images {
         let data = try Data(contentsOf: image.file)
         let name = image.file.lastPathComponent
+        // Video clips go as files: the agent gets a path, as with any other file.
+        let type = image.mimeType.hasPrefix("image/") ? "image" : "file"
         let upload = try rpc(
           "attachments.createUploadUrl",
-          ["type": "image", "name": name, "mimeType": image.mimeType, "sizeBytes": data.count])
+          ["type": type, "name": name, "mimeType": image.mimeType, "sizeBytes": data.count])
         guard let id = upload["attachmentId"] as? String, let path = upload["relativeUrl"] as? String
         else { throw Failure("upload URL missing from T3's reply") }
         try post(data, to: URL(string: origin + path)!, mimeType: image.mimeType)
         attachments.append([
-          "type": "image", "id": id, "name": name, "mimeType": image.mimeType,
+          "type": type, "id": id, "name": name, "mimeType": image.mimeType,
           "sizeBytes": data.count,
         ])
       }
