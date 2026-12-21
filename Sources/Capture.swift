@@ -1,28 +1,35 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// Screenshot by freezing the screen first, like macOS's own shortcut: the display under the
 /// pointer is captured the moment the camera is pressed, shown still in a topmost window, and
-/// the area is dragged on that picture. The overlay takes keyboard and mouse focus, so the app
-/// behind it (a game, say) receives nothing; focus goes back to that app afterwards.
-/// Drag an area, click once for the whole screen, Escape cancels.
+/// the area is dragged on that picture (screenshotMode "freeze"). The default is macOS's own
+/// crosshair. Drag an area, click once for the whole screen; Escape or 30 s cancels.
 final class Screenshot {
   private var overlay: NSWindow?
-  private var previousApp: NSRunningApplication?
   private var crosshair: Process?
   var isCapturing: Bool { overlay != nil || crosshair != nil }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard !isCapturing else { return }
     guard Config.current.screenshotMode == "freeze" else { return crosshair(into: folder, completion) }
+    // Every way the freeze can fail falls back to macOS's own crosshair, never a stuck overlay.
+    guard CGPreflightScreenCaptureAccess() else {
+      log("freeze needs Screen Recording permission; using the crosshair")
+      CGRequestScreenCaptureAccess()
+      return crosshair(into: folder, completion)
+    }
     let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
       ?? NSScreen.main!
-    guard let frozen = Self.snapshot(of: screen) else {
-      log("could not capture the screen; is Screen Recording allowed?")
-      return completion(nil)
+    guard let frozen = Self.snapshot(of: screen), !Self.looksBlank(frozen) else {
+      log("the screen snapshot was blank; using the crosshair")
+      return crosshair(into: folder, completion)
     }
-    previousApp = NSWorkspace.shared.frontmostApplication
-    let window = OverlayWindow(
-      contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    // A non-activating panel takes the keyboard without activating this app, so macOS never
+    // switches away from a full-screen app's Space.
+    let window = OverlayPanel(
+      contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+      defer: false)
     window.level = .screenSaver
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
     window.isOpaque = true
@@ -37,10 +44,19 @@ final class Screenshot {
     window.contentView = view
     window.setFrame(screen.frame, display: true)
     overlay = window
-    NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(view)
+    // Escape as a system hotkey works even if the panel never gets key events.
+    escape = registerHotKey(4, key: kVK_Escape, modifiers: 0) { [weak self] in self?.stop() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self, weak window] in
+      guard let self, let window, self.overlay === window else { return }
+      log("screenshot overlay timed out")
+      self.stop()
+    }
   }
+
+  static let timeout: TimeInterval = 30
+  private var escape: EventHotKeyRef?
 
   func stop() {
     crosshair?.terminate()
@@ -80,10 +96,29 @@ final class Screenshot {
   }
 
   private func close() {
+    unregisterHotKey(4, &escape)
     overlay?.orderOut(nil)
     overlay = nil
-    if let app = previousApp, app != NSRunningApplication.current { app.activate() }
-    previousApp = nil
+  }
+
+  /// True when an image is (nearly) one flat colour: what a capture without Screen Recording
+  /// permission, or of a protected surface, comes back as. Samples a grid of pixels.
+  static func looksBlank(_ image: CGImage) -> Bool {
+    guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return true }
+    let perPixel = image.bitsPerPixel / 8
+    guard perPixel >= 3 else { return true }
+    var low = [255, 255, 255], high = [0, 0, 0]
+    for row in stride(from: 0, to: image.height, by: max(1, image.height / 24)) {
+      for col in stride(from: 0, to: image.width, by: max(1, image.width / 24)) {
+        let offset = row * image.bytesPerRow + col * perPixel
+        for channel in 0..<3 {
+          let value = Int(bytes[offset + channel])
+          low[channel] = min(low[channel], value)
+          high[channel] = max(high[channel], value)
+        }
+      }
+    }
+    return (0..<3).allSatisfy { high[$0] - low[$0] < 8 }
   }
 
   /// The display's pixels right now, via `screencapture -x -D n` (no sound, no UI).
@@ -97,10 +132,14 @@ final class Screenshot {
     let file = FileManager.default.temporaryDirectory
       .appendingPathComponent("quick-send-freeze-\(UUID().uuidString).png")
     defer { try? FileManager.default.removeItem(at: file) }
+    // Read the bytes before the file is deleted: CGImageSource decodes lazily, and an image
+    // whose file is gone draws as nothing (the overlay then showed a flat gray screen).
     guard (try? run("/usr/sbin/screencapture", ["-x", "-D", "\(index)", file.path])) != nil,
-      let source = CGImageSourceCreateWithURL(file as CFURL, nil)
+      let data = try? Data(contentsOf: file),
+      let source = CGImageSourceCreateWithData(data as CFData, nil)
     else { return nil }
-    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    return CGImageSourceCreateImageAtIndex(
+      source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
   }
 
   /// Crops `rect` (view points, origin bottom-left) out of the frozen pixels and saves shot-N.png.
@@ -117,7 +156,7 @@ final class Screenshot {
   }
 }
 
-private final class OverlayWindow: NSWindow {
+private final class OverlayPanel: NSPanel {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
 }

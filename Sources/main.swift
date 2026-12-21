@@ -111,47 +111,6 @@ func messageText(_ recording: Recording) -> String {
   return "[\(parts.joined(separator: " · "))]\n\n\(transcript)"
 }
 
-// MARK: Hotkeys
-
-var hotKeyActions: [UInt32: () -> Void] = [:]
-
-@discardableResult
-func registerHotKey(_ id: UInt32, key: Int, modifiers: Int, action: @escaping () -> Void)
-  -> EventHotKeyRef?
-{
-  var ref: EventHotKeyRef?
-  let status = RegisterEventHotKey(
-    UInt32(key), UInt32(modifiers), EventHotKeyID(signature: 0x5433_5153, id: id),
-    GetApplicationEventTarget(), 0, &ref)
-  guard status == noErr else {
-    log("hotkey \(id) is taken by another app (OSStatus \(status))")
-    return nil
-  }
-  hotKeyActions[id] = action
-  return ref
-}
-
-func unregisterHotKey(_ id: UInt32, _ ref: inout EventHotKeyRef?) {
-  if let ref { UnregisterEventHotKey(ref) }
-  ref = nil
-  hotKeyActions[id] = nil
-}
-
-func installHotKeyHandler() {
-  var eventType = EventTypeSpec(
-    eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-  InstallEventHandler(
-    GetApplicationEventTarget(),
-    { _, event, _ in
-      var id = EventHotKeyID()
-      GetEventParameter(
-        event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-        MemoryLayout<EventHotKeyID>.size, nil, &id)
-      if let action = hotKeyActions[id.id] { DispatchQueue.main.async(execute: action) }
-      return noErr
-    }, 1, &eventType, nil, nil)
-}
-
 // MARK: Screenshots
 
 struct Thumbnails: View {
@@ -744,6 +703,21 @@ final class Voice {
 }
 
 // MARK: Main
+
+// `t3-quick-send diagnose <file>` writes what screen capture sees, for troubleshooting. Launch it
+// with `open -n -g "T3 Quick Send.app" --args diagnose <file>` so it runs with the app's own
+// permissions, not the terminal's.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "diagnose" {
+  var lines = ["screenCaptureAccess=\(CGPreflightScreenCaptureAccess())"]
+  lines.append("frontmost=\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "none")")
+  for (i, screen) in NSScreen.screens.enumerated() {
+    let image = Screenshot.snapshot(of: screen)
+    lines.append(
+      "screen\(i)=\(Int(screen.frame.width))x\(Int(screen.frame.height)) snapshot=\(image.map { "\($0.width)x\($0.height)" } ?? "nil") blank=\(image.map(Screenshot.looksBlank) ?? true)")
+  }
+  try? lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
+  exit(0)
+}
 
 // `T3 Quick Send transcribe <wav>` prints a transcript with the configured engine and exits,
 // so engines can be tested without the live app sending or toasting anything.

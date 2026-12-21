@@ -206,6 +206,11 @@ let corners = [(0, 0), (99, 0), (0, 49), (99, 49)].compactMap { shot?.colorAt(x:
 check(corners.count == 4 && corners.allSatisfy { $0.redComponent > 0.9 && $0.blueComponent < 0.1 },
   "38. every corner of the crop is inside the red quadrant")
 check(shotFile?.lastPathComponent == "shot-1.png", "39. screenshots are numbered shot-N.png")
+let flat = CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+flat.setFillColor(CGColor(gray: 0.5, alpha: 1)); flat.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+check(Screenshot.looksBlank(flat.makeImage()!), "40. a flat gray snapshot is detected as blank (falls back to the crosshair)")
+check(!Screenshot.looksBlank(screenImage), "41. a snapshot with real content is not blank")
 
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")

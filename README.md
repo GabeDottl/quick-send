@@ -33,7 +33,7 @@ Every message is saved to disk before it is sent, so a crash, a failed transcrip
 | Control+Shift+Space | A floating text box opens. Enter sends the text to the text target. |
 | Control+Space | Recording starts. Press again, or click ✓, to transcribe and send to the voice target. |
 | Escape, or X | Cancels a recording. The audio is kept, so you can recover it. |
-| Camera button | The display under the pointer freezes. Drag an area on the still picture, or click once for the whole display. Escape cancels. The app behind gets no clicks or keys while you select, and gets focus back afterwards. Click a thumbnail to remove it. |
+| Camera button | macOS's own crosshair: drag an area, press Space to pick a window, Escape cancels. Click a thumbnail to remove it. With `screenshotMode` set to `freeze`, the display under the pointer freezes first and you drag on the still picture; Escape or 30 seconds cancels. |
 
 Voice messages start with a line like `[Voice dictation via Quick Send · 0:42 · 2 images]`, so the agent knows the text was spoken and may hold transcription errors. Typed messages are sent unchanged.
 
@@ -114,6 +114,7 @@ Other apps can drive these actions by posting the distributed notification `<bun
 | `t3Database` | `~/.t3/userdata/statev2.sqlite` | T3's database, opened read-only |
 | `dataFolder` | `~/Library/Application Support/T3 Quick Send` | Recordings and dictionary files |
 | `monologueSync` | `true` | Merge Monologue's dictionary |
+| `screenshotMode` | `"crosshair"` | `crosshair` (macOS's own selection) or `freeze` (freeze the display first). Freeze falls back to the crosshair without Screen Recording permission. |
 | `bundleId` | `com.example.t3-quick-send` | App bundle id and LaunchAgent label, used by `install.sh` |
 
 ## What it needs from T3 Code
@@ -133,6 +134,7 @@ Other apps can drive these actions by posting the distributed notification `<bun
 | "no visited T3 thread found" | Open a thread in T3 once, or set the target to a thread id. |
 | Every transcript says "Apple (fallback)" | The Deepgram key is missing or rejected. Check `deepgramKeyFile` and the log. |
 | Names come out wrong | Add them to `dictionary-extra.json` or to Monologue's dictionary. |
+| Freeze mode shows the crosshair instead | Screen Recording is off for Quick Send, or the snapshot came back blank (see the log). Run `open -n -g ~/Applications/"T3 Quick Send.app" --args diagnose /tmp/qs.txt` and read `/tmp/qs.txt`. |
 | A 401 from T3 | Quick Send re-issues its token once. If that fails, check that `t3` runs in a terminal. |
 
 Run `tests/run.sh` for the storage, speech, dictionary and capture tests.
