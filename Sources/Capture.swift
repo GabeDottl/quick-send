@@ -8,10 +8,12 @@ import AppKit
 final class Screenshot {
   private var overlay: NSWindow?
   private var previousApp: NSRunningApplication?
-  var isCapturing: Bool { overlay != nil }
+  private var crosshair: Process?
+  var isCapturing: Bool { overlay != nil || crosshair != nil }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
-    guard overlay == nil else { return }
+    guard !isCapturing else { return }
+    guard Config.current.screenshotMode == "freeze" else { return crosshair(into: folder, completion) }
     let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
       ?? NSScreen.main!
     guard let frozen = Self.snapshot(of: screen) else {
@@ -40,7 +42,42 @@ final class Screenshot {
     window.makeFirstResponder(view)
   }
 
-  func stop() { (overlay?.contentView as? FreezeView)?.finish?(nil) }
+  func stop() {
+    crosshair?.terminate()
+    (overlay?.contentView as? FreezeView)?.finish?(nil)
+  }
+
+  /// macOS's own selection (`screencapture -i`): drag an area, Space for a window, Escape
+  /// cancels. It works over full-screen apps and needs no overlay of ours.
+  private func crosshair(into folder: URL, _ completion: @escaping (URL?) -> Void) {
+    let file = Self.nextFile(in: folder)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    process.arguments = ["-i", "-x", file.path]
+    process.terminationHandler = { _ in
+      DispatchQueue.main.async {
+        self.crosshair = nil
+        completion(FileManager.default.fileExists(atPath: file.path) ? file : nil)
+      }
+    }
+    do {
+      try process.run()
+      crosshair = process
+    } catch {
+      log("screencapture did not start: \(error)")
+      completion(nil)
+    }
+  }
+
+  static func nextFile(in folder: URL) -> URL {
+    var index = 1
+    var file = folder.appendingPathComponent("shot-1.png")
+    while FileManager.default.fileExists(atPath: file.path) {
+      index += 1
+      file = folder.appendingPathComponent("shot-\(index).png")
+    }
+    return file
+  }
 
   private func close() {
     overlay?.orderOut(nil)
@@ -74,12 +111,7 @@ final class Screenshot {
       width: rect.width * scale, height: rect.height * scale
     ).integral
     guard let cropped = image.cropping(to: pixels) else { return nil }
-    var index = 1
-    var file = folder.appendingPathComponent("shot-1.png")
-    while FileManager.default.fileExists(atPath: file.path) {
-      index += 1
-      file = folder.appendingPathComponent("shot-\(index).png")
-    }
+    let file = nextFile(in: folder)
     let data = NSBitmapImageRep(cgImage: cropped).representation(using: .png, properties: [:])
     return (try? data?.write(to: file)) != nil ? file : nil
   }

@@ -20,6 +20,9 @@ struct Config: Codable {
   var t3Database = "~/.t3/userdata/statev2.sqlite"
   /// Recordings, the merged dictionary and your own dictionary entries live here.
   var dataFolder = "~/Library/Application Support/T3 Quick Send"
+  /// "crosshair" (default): macOS's own `screencapture -i` selection. "freeze": snapshot the
+  /// display first and select on the still picture (experimental).
+  var screenshotMode = "crosshair"
   /// Read Monologue's dictionary (read-only) into the shared vocabulary.
   var monologueSync = true
   /// Used by install.sh for the app bundle and LaunchAgent, and for notification names.
@@ -42,6 +45,7 @@ struct Config: Codable {
     t3Database = try c.decodeIfPresent(String.self, forKey: .t3Database) ?? d.t3Database
     dataFolder = try c.decodeIfPresent(String.self, forKey: .dataFolder) ?? d.dataFolder
     monologueSync = try c.decodeIfPresent(Bool.self, forKey: .monologueSync) ?? d.monologueSync
+    screenshotMode = try c.decodeIfPresent(String.self, forKey: .screenshotMode) ?? d.screenshotMode
     bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId) ?? d.bundleId
   }
 
