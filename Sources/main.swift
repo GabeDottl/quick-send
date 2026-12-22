@@ -80,7 +80,7 @@ func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: Deskt
     "hasTranscript": recording.meta.transcript != nil, "attachments": recording.meta.images,
   ])
   deliveryQueue.async {
-    guard var latest = Store.load(recording.folder) else { return }
+    guard var latest = Store.load(recording.folder), latest.meta.status != .recording else { return }
     if fromHistory {
       if latest.meta.desktopDeliveryPending && retarget == nil { return }
       if (latest.meta.status == .sent) != (recording.meta.status == .sent) { return }
@@ -193,8 +193,10 @@ func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: Deskt
 
 /// Retry from the history: transcribe and save for review, so the card can offer Send.
 func transcribeOnly(_ recording: Recording, engine: String? = nil) {
+  guard recording.meta.status != .recording else { return }
   deliveryQueue.async {
-    guard var recording = Store.load(recording.folder), !recording.meta.desktopDeliveryPending else { return }
+    guard var recording = Store.load(recording.folder), recording.meta.status != .recording,
+      !recording.meta.desktopDeliveryPending else { return }
     if recording.meta.desktopReceipt != nil {
       recording.meta.dispatchKey = UUID().uuidString
       recording.meta.desktopReceipt = nil
@@ -749,7 +751,8 @@ final class MicHealth {
 
 final class Voice {
   let model = PillModel()
-  let screenshot = Screenshot()
+  private var screenshot = Screenshot()
+  private var pendingCaptures: [URL: (capture: Screenshot, lookup: DesktopLookup?, shouldSend: Bool)] = [:]
   private let engine = AVAudioEngine()
   private let health = MicHealth()
   private var writer: WAVWriter?
@@ -867,6 +870,7 @@ final class Voice {
       fail(recording, "The microphone did not start: \(error.localizedDescription)")
       return
     }
+    screenshot = Screenshot()
     self.recording = recording
     self.writer = writer
     registerEscape()
@@ -946,12 +950,7 @@ final class Voice {
   private func screenshotByKey() {
     guard let folder = recording?.folder else { return }
     screenshot.captureScreen(into: folder) { [self] file in
-      guard isRecording, recording?.folder == folder, let file else { return }
-      model.shots.append(file)
-      recording?.meta.images = model.shots.map(\.lastPathComponent)
-      try? recording?.save()
-      if finishAfterCapture { return finish() }
-      resizePill()
+      captured(file, for: folder)
     }
   }
 
@@ -973,9 +972,8 @@ final class Voice {
 
   /// Stops audio and closes the WAV; returns the recording with its screenshots listed.
   private func stop() -> Recording? {
-    screenshot.stop()
-    engine.inputNode.removeTap(onBus: 0)
     engine.stop()
+    engine.inputNode.removeTap(onBus: 0)
     let duration = writer?.close()
     writer = nil
     if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
@@ -999,21 +997,7 @@ final class Voice {
   /// Cancelling keeps the files, marked cancelled, so a stray Escape can still be recovered.
   func cancel(via: String = "the X button") {
     Events.add(recording?.folder, "cancel", ["via": via, "clip": "\(model.clip)"])
-    guard var recording = stop() else { return }
-    recording.meta.status = .cancelled
-    // Remember the thread in view, so a later Recover sends where it would have gone.
-    let lookup = desktopLookup
-    desktopLookup = nil
-    if lookup == nil { recording.meta.target = try? resolveTarget(for: .voice) }
-    try? recording.save()
-    if let lookup {
-      let folder = recording.folder
-      deliveryQueue.async {
-        guard var saved = Store.load(folder), saved.meta.status == .cancelled else { return }
-        pinTarget(lookup, on: &saved)
-        try? saved.save()
-      }
-    }
+    guard endDictation(shouldSend: false) else { return }
     NSSound(named: "Bottle")?.play()
     history.refresh()
     Toast.show("Canceled, saved to Dictations", action: ("Recover", { history.showMenu() }))
@@ -1021,57 +1005,94 @@ final class Voice {
 
   func finish() {
     Events.add(recording?.folder, "send.pressed", [
-      "clip": "\(model.clip)", "capturing": screenshot.isCapturing, "waiting": finishAfterCapture,
+      "clip": "\(model.clip)", "capturing": screenshot.isCapturing,
     ])
-    if screenshot.isCapturing || screenshot.isRecordingClip {
-      // Interrupt only once: a second SIGINT could stop the clip before it is written.
-      if !finishAfterCapture {
-        stopClip()
-        screenshot.stop()
-      }
-      finishAfterCapture = true
-      return
-    }
-    finishAfterCapture = false
-    guard var recording = stop() else { return }
-    recording.meta.status = .recorded
-    // The target is the thread in view now, not whenever transcription ends.
-    let lookup = desktopLookup
-    desktopLookup = nil
-    if lookup == nil { recording.meta.target = try? resolveTarget(for: .voice) }
-    try? recording.save()
-    NSSound(named: "Pop")?.play()
-    deliver(recording, desktopLookup: lookup)
+    if endDictation(shouldSend: true) { NSSound(named: "Pop")?.play() }
   }
 
-  private func capture(clip: Bool) {
-    guard let folder = recording?.folder else { return }
-    let done = { [self] (file: URL?) in
-      guard isRecording, recording?.folder == folder else {
-        // Cancelled meanwhile: the clip still joins its recording in Dictations.
-        if let file, var cancelled = Store.load(folder) {
-          cancelled.meta.images.append(file.lastPathComponent)
-          try? cancelled.save()
-          history.refresh()
-        }
-        return
+  @discardableResult
+  private func endDictation(shouldSend: Bool) -> Bool {
+    guard var recording = stop() else { return false }
+    let lookup = desktopLookup
+    desktopLookup = nil
+    if lookup == nil { pinVoiceTarget(on: &recording) }
+    if screenshot.isCapturing || screenshot.isRecordingClip {
+      // Keep Dictations from sending a partial recording while its attachments are being saved.
+      try? recording.save()
+      pendingCaptures[recording.folder] = (screenshot, lookup, shouldSend)
+      stopCapture()
+      finishPendingCapture(for: recording.folder)
+    } else {
+      complete(recording, lookup: lookup, shouldSend: shouldSend)
+    }
+    return true
+  }
+
+  private func pinVoiceTarget(on recording: inout Recording) {
+    do { recording.meta.target = try resolveTarget(for: .voice) }
+    catch { recording.meta.targetError = error.localizedDescription }
+  }
+
+  private func complete(_ recording: Recording, lookup: DesktopLookup?, shouldSend: Bool) {
+    var recording = recording
+    if shouldSend {
+      recording.meta.status = .recorded
+      try? recording.save()
+      deliver(recording, desktopLookup: lookup)
+    } else if let lookup {
+      let folder = recording.folder
+      try? recording.save()
+      deliveryQueue.async {
+        guard var saved = Store.load(folder) else { return }
+        pinTarget(lookup, on: &saved)
+        saved.meta.status = .cancelled
+        try? saved.save()
+        DispatchQueue.main.async { history.refresh() }
       }
+    } else {
+      recording.meta.status = .cancelled
+      try? recording.save()
+      history.refresh()
+    }
+  }
+
+  private func finishPendingCapture(for folder: URL) {
+    guard let pending = pendingCaptures[folder],
+      !pending.capture.isCapturing, !pending.capture.isRecordingClip else { return }
+    pendingCaptures.removeValue(forKey: folder)
+    if let saved = Store.load(folder) {
+      complete(saved, lookup: pending.lookup, shouldSend: pending.shouldSend)
+    }
+  }
+
+  private func captured(_ file: URL?, for folder: URL) {
+    if recording?.folder == folder {
       if let file {
         model.shots.append(file)
         recording?.meta.images = model.shots.map(\.lastPathComponent)
         try? recording?.save()
       }
-      if finishAfterCapture { return finish() }
       resizePill()
+      return
     }
+    guard pendingCaptures[folder] != nil else { return }
+    if let file, var saved = Store.load(folder) {
+      saved.meta.images.append(file.lastPathComponent)
+      try? saved.save()
+    }
+    finishPendingCapture(for: folder)
+  }
+
+  private func capture(clip: Bool) {
+    guard let folder = recording?.folder else { return }
     if clip {
       // The pill stays up while the screen records; the button turns red and stops it.
       Events.add(folder, "button.clip", ["clip": "\(model.clip)"])
       if screenshot.isRecordingClip { return stopClip() }
       model.clip = .recording
       screenshot.startClip(into: folder) { [self] file in
-        model.clip = .none
-        done(file)
+        if recording?.folder == folder { model.clip = .none }
+        captured(file, for: folder)
       }
       return
     }
@@ -1081,8 +1102,8 @@ final class Voice {
     unregisterHotKey(3, &escapeHotKey)
     pill.orderOut(nil)
     screenshot.capture(into: folder) { [self] file in
-      done(file)
-      guard isRecording else { return }
+      captured(file, for: folder)
+      guard recording?.folder == folder else { return }
       registerEscape()
       showPill()
     }
@@ -1132,8 +1153,11 @@ final class Voice {
     screenshot.stopClip()
   }
 
-  /// Set when Send is pressed during a capture: the clip or picker is stopped, then all is sent.
-  private var finishAfterCapture = false
+  private func stopCapture() {
+    // A second interrupt can lose the clip while screencapture is finalizing it.
+    if model.clip == .recording { stopClip() }
+    screenshot.stopPicker()
+  }
 
   private func removeShot(_ file: URL) {
     if let index = sounds.firstIndex(where: { $0.file == file }) {

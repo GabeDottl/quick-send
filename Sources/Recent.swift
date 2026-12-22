@@ -360,11 +360,13 @@ struct Card: View {
 
   /// Saves an edited transcript; anything not yet sent is then ready to Send.
   private func saveEdit() {
+    guard recording.meta.status != .recording else { return }
     let folder = recording.folder
     let transcript = draft.trimmed
     editing = false
     deliveryQueue.async {
-      guard var edited = Store.load(folder), !edited.meta.desktopDeliveryPending else { return }
+      guard var edited = Store.load(folder), edited.meta.status != .recording,
+        !edited.meta.desktopDeliveryPending else { return }
       edited.meta.transcript = transcript
       if edited.meta.status != .sent {
         edited.meta.status = .transcribed
@@ -535,6 +537,7 @@ final class History {
 
   /// Sends the transcript and images, optionally to another thread.
   static func send(_ original: Recording, to threadId: String?) {
+    guard original.meta.status != .recording else { return }
     Events.add(original.folder, "send.requested", [
       "status": original.meta.status.rawValue, "thread": threadId ?? "saved or configured",
     ])

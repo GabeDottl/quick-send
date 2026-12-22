@@ -14,6 +14,7 @@ final class Screenshot {
 
   /// A screen recording in progress; screenshots can still be taken while it runs.
   private var clip: Process?
+  private var clipStopRequested = false
   var isRecordingClip: Bool { clip != nil }
 
   /// Records the display under the pointer until `stopClip`, with no UI of its own, so the pill
@@ -21,6 +22,7 @@ final class Screenshot {
   /// recording keeps the mic.
   func startClip(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard clip == nil else { return }
+    clipStopRequested = false
     let file = Self.nextFile(in: folder, prefix: "clip", ext: "mov")
     let display = Self.displayIndex(of: activeScreen())
     let started = Date()
@@ -50,7 +52,9 @@ final class Screenshot {
 
   /// Interrupting saves the clip; its completion then runs with the file.
   func stopClip() {
-    guard let clip, clip.isRunning else { return }
+    guard !clipStopRequested, let clip, clip.isRunning else { return }
+    // A second SIGINT can interrupt the native recorder while it is closing the movie.
+    clipStopRequested = true
     log("stopping the screen recording (pid \(clip.processIdentifier))")
     clip.interrupt()
   }
@@ -103,11 +107,11 @@ final class Screenshot {
     window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(view)
     // Escape as a system hotkey works even if the panel never gets key events.
-    escape = registerHotKey(4, key: kVK_Escape, modifiers: 0) { [weak self] in self?.stop() }
+    escape = registerHotKey(4, key: kVK_Escape, modifiers: 0) { [weak self] in self?.stopPicker() }
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self, weak window] in
       guard let self, let window, self.overlay === window else { return }
       Events.add(folder, "screenshot.timeout", ["seconds": Self.timeout])
-      self.stop()
+      self.stopPicker()
     }
   }
 
@@ -133,8 +137,12 @@ final class Screenshot {
 
   /// Closes the picker or overlay and stops a clip, saving what it recorded.
   func stop() {
-    picker?.interrupt()
     stopClip()
+    stopPicker()
+  }
+
+  func stopPicker() {
+    picker?.interrupt()
     (overlay?.contentView as? FreezeView)?.finish?(nil)
   }
 

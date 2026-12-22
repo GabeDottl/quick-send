@@ -314,6 +314,7 @@ let (clipped2, onMain, recordingUntilDone): (URL?, Bool, Bool) = await withCheck
   }
   DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
     clipper.stopClip()
+    clipper.stopClip() // A duplicate stop must still produce a valid movie.
     // Between stop and the shrunk file, Send must still see a clip in progress.
     stillRecording = clipper.isRecordingClip
   }
