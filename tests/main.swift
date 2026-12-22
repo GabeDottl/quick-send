@@ -242,6 +242,33 @@ check(frames.map(\.lastPathComponent) == ["clip-2-at-0m00s.jpg", "clip-2-at-0m05
   "44. a 12 s clip sends three frames, named by time (\(frames.map(\.lastPathComponent)))")
 check(frames.allSatisfy { NSImage(contentsOf: $0) != nil }, "45. the frames are readable images")
 
+print("Scenario: Send during a screen recording (it crashed the app once)")
+// A real 2 s recording of the screen, into a temp folder. The completion closes the pill in the
+// app, so it must run on the main thread: off it, AppKit killed the app mid-dictation.
+let clipper = Screenshot()
+let clipFolder = shotFile!.deletingLastPathComponent().appendingPathComponent("clip-run")
+try fm.createDirectory(at: clipFolder, withIntermediateDirectories: true)
+let (clipped2, onMain, recordingUntilDone): (URL?, Bool, Bool) = await withCheckedContinuation { done in
+  var stillRecording = true
+  clipper.startClip(into: clipFolder) { file in
+    done.resume(returning: (file, Thread.isMainThread, stillRecording))
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+    clipper.stopClip()
+    // Between stop and the shrunk file, Send must still see a clip in progress.
+    stillRecording = clipper.isRecordingClip
+  }
+}
+check(onMain, "46. the clip's completion runs on the main thread")
+check(recordingUntilDone, "47. a stopped clip counts as in progress until it is saved, so Send waits for it")
+var clipWidth: CGFloat = 0
+if let clipped2, let clipTrack = try await AVURLAsset(url: clipped2).loadTracks(withMediaType: .video).first {
+  clipWidth = try await clipTrack.load(.naturalSize).width
+}
+check(clipped2 != nil && !clipper.isRecordingClip && clipWidth == 1280,
+  "48. stopping saves the clip, shrunk to 1280 wide (\(Int(clipWidth)))")
+try? fm.removeItem(at: clipFolder)
+
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

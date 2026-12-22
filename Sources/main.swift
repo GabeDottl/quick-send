@@ -343,7 +343,7 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
   /// Hiding stops a screen recording, so none runs on unseen.
   func hide() {
-    screenshot.stopClip()
+    if screenshot.isRecordingClip { stopClip() }
     panel.orderOut(nil)
   }
 
@@ -367,12 +367,12 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
       show()
     }
     if clip {
-      if screenshot.isRecordingClip { return screenshot.stopClip() }
+      if screenshot.isRecordingClip { return stopClip() }
       screenshot.startClip(into: draft.folder) { [self] file in
-        setClipButton(recording: false)
+        setClipButton(.none)
         done(file)
       }
-      setClipButton(recording: screenshot.isRecordingClip)
+      setClipButton(screenshot.isRecordingClip ? .recording : .none)
       return
     }
     guard !screenshot.isCapturing else { return }
@@ -383,12 +383,22 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
   /// Enter while the screen records: stop the clip, then send with it.
   private var sendAfterClip = false
 
-  private func setClipButton(recording: Bool) {
-    video.image = NSImage(
-      systemSymbolName: recording ? "stop.fill" : "video.fill",
-      accessibilityDescription: recording ? "Stop screen recording" : "Record the screen")
-    video.contentTintColor = recording ? .systemRed : .secondaryLabelColor
-    video.toolTip = recording ? "Stop the screen recording" : "Record the screen"
+  private func stopClip() {
+    setClipButton(.saving)
+    screenshot.stopClip()
+  }
+
+  private func setClipButton(_ state: PillModel.Clip) {
+    let (symbol, tip): (String, String) =
+      switch state {
+      case .none: ("video.fill", "Record the screen")
+      case .recording: ("stop.fill", "Stop the screen recording")
+      case .saving: ("hourglass", "Saving the screen recording")
+      }
+    video.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+    video.contentTintColor = state == .recording ? .systemRed : .secondaryLabelColor
+    video.toolTip = tip
+    video.isEnabled = state != .saving
   }
 
   private func layoutThumbnails() {
@@ -423,7 +433,7 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
     if screenshot.isRecordingClip {
       sendAfterClip = true
-      screenshot.stopClip()
+      stopClip()
       return true
     }
     send()
@@ -455,12 +465,14 @@ final class PillModel: ObservableObject {
   @Published var bars = [CGFloat](repeating: 0, count: barCount)
   @Published var shots: [URL] = []
   @Published var error: String?
-  @Published var recordingClip = false
+  /// The screen recording: none, recording, or saving (stopped, being shrunk).
+  enum Clip { case none, recording, saving }
+  @Published var clip = Clip.none
 
   func reset() {
     bars = [CGFloat](repeating: 0, count: Self.barCount)
     shots = []
-    recordingClip = false
+    clip = .none
     error = nil
   }
 }
@@ -503,10 +515,17 @@ struct PillView: View {
         .background(Capsule().fill(Color(white: 0.11)))
         .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
         sideButton("camera.fill", help: "Add a screenshot", action: screenshot)
-        sideButton(
-          model.recordingClip ? "stop.fill" : "video.fill",
-          help: model.recordingClip ? "Stop the screen recording" : "Record the screen",
-          active: model.recordingClip, action: clip)
+        switch model.clip {
+        case .none: sideButton("video.fill", help: "Record the screen", action: clip)
+        case .recording:
+          sideButton("stop.fill", help: "Stop the screen recording", active: true, action: clip)
+        case .saving:
+          ProgressView().controlSize(.small).colorScheme(.dark)
+            .frame(width: 36, height: 36)
+            .background(Circle().fill(Color(white: 0.11)))
+            .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
+            .help("Saving the screen recording")
+        }
       }
     }
     .padding(6)
@@ -731,7 +750,10 @@ final class Voice {
   func finish() {
     if screenshot.isCapturing || screenshot.isRecordingClip {
       // Interrupt only once: a second SIGINT could stop the clip before it is written.
-      if !finishAfterCapture { screenshot.stop() }
+      if !finishAfterCapture {
+        stopClip()
+        screenshot.stop()
+      }
       finishAfterCapture = true
       return
     }
@@ -748,7 +770,15 @@ final class Voice {
   private func capture(clip: Bool) {
     guard let folder = recording?.folder else { return }
     let done = { [self] (file: URL?) in
-      guard isRecording else { return }
+      guard isRecording, recording?.folder == folder else {
+        // Cancelled meanwhile: the clip still joins its recording in Dictations.
+        if let file, var cancelled = Store.load(folder) {
+          cancelled.meta.images.append(file.lastPathComponent)
+          try? cancelled.save()
+          history.refresh()
+        }
+        return
+      }
       if let file {
         model.shots.append(file)
         recording?.meta.images = model.shots.map(\.lastPathComponent)
@@ -759,10 +789,10 @@ final class Voice {
     }
     if clip {
       // The pill stays up while the screen records; the button turns red and stops it.
-      if screenshot.isRecordingClip { return screenshot.stopClip() }
-      model.recordingClip = true
+      if screenshot.isRecordingClip { return stopClip() }
+      model.clip = .recording
       screenshot.startClip(into: folder) { [self] file in
-        model.recordingClip = false
+        model.clip = .none
         done(file)
       }
       return
@@ -777,6 +807,13 @@ final class Voice {
       registerEscape()
       showPill()
     }
+  }
+
+  /// Stopping shows at once; saving the smaller copy takes a few seconds more.
+  private func stopClip() {
+    guard model.clip == .recording else { return }
+    model.clip = .saving
+    screenshot.stopClip()
   }
 
   /// Set when Send is pressed during a capture: the clip or picker is stopped, then all is sent.

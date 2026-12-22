@@ -29,7 +29,9 @@ final class Screenshot {
         return completion(nil)
       }
       // Still recording as far as Send is concerned until the smaller copy is in place.
-      Task {
+      // On the main actor: the completion closes windows, and AppKit off the main thread
+      // crashes the app (it did, on Send during a clip).
+      Task { @MainActor in
         await Self.shrink(file)
         self?.clip = nil
         completion(file)
