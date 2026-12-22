@@ -163,7 +163,17 @@ func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: Deskt
         return
       }
       // A clip goes with still frames the model can see; the video is there to dig into.
-      let images = recording.imageFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+      let localClip = recording.meta.localClip.flatMap { clip -> LocalClip? in
+        let file = recording.folder.appendingPathComponent(clip.filename)
+        guard T3.usesLocalServer, recording.meta.images.contains(clip.filename) else { return nil }
+        let bytes = Events.bytes(file)
+        guard bytes > 0 else { return nil }
+        // Long clips and uncompressed fallbacks can exceed T3's upload limit even after processing.
+        return !fromHistory || !clip.compressionFinished || bytes > T3.maxFileBytes ? clip : nil
+      }
+      let images = recording.imageFiles.filter {
+        $0.lastPathComponent != localClip?.filename && FileManager.default.fileExists(atPath: $0.path)
+      }
         .flatMap { file in
           Screenshot.isClip(file)
             ? [T3.Image(file: file, mimeType: "video/quicktime")]
@@ -172,7 +182,8 @@ func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: Deskt
               ? [T3.Image(file: file, mimeType: "audio/wav")]
               : [Screenshot.fitForUpload(file)].map { T3.Image(file: $0.file, mimeType: $0.mimeType) }
         }
-      try T3.send(messageText(recording), images: images, to: threadId, events: recording.folder)
+      let text = messageText(recording, localClip: localClip)
+      try T3.send(text, images: images, to: threadId, events: recording.folder)
       recording.meta.status = .sent
       recording.meta.sentAt = Date()
       recording.meta.failedStep = nil
@@ -180,7 +191,8 @@ func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: Deskt
       try? recording.save()
       Events.add(recording.folder, "sent", ["thread": threadId, "attachments": images.count])
       DispatchQueue.main.async {
-        let counts = attachmentCounts(recording.imageFiles)
+        var counts = attachmentCounts(recording.imageFiles.filter { $0.lastPathComponent != localClip?.filename })
+        if localClip != nil { counts.append("a video path") }
         let extra = counts.isEmpty ? "" : " with \(counts.joined(separator: " and "))"
         Toast.show("Sent to \(recording.meta.targetTitle ?? threadId)\(extra)")
         history.refresh()
@@ -227,7 +239,7 @@ func transcribeOnly(_ recording: Recording, engine: String? = nil) {
 
 /// Voice messages lead with a tag so the receiving agent reads the transcript as speech, which
 /// can be garbled, while still taking it as the user's own request. Typed messages go as typed.
-func messageText(_ recording: Recording) -> String {
+func messageText(_ recording: Recording, localClip: LocalClip? = nil) -> String {
   let transcript = recording.meta.transcript ?? ""
   guard recording.meta.kind == Kind.voice.rawValue else { return transcript }
   var parts = ["Voice dictation via Quick Send"]
@@ -235,8 +247,10 @@ func messageText(_ recording: Recording) -> String {
     let seconds = Int(duration.rounded())
     parts.append("\(seconds / 60):\(String(format: "%02d", seconds % 60))")
   }
-  parts += attachmentCounts(recording.imageFiles)
-  return "[\(parts.joined(separator: " · "))]\n\n\(transcript)"
+  parts += attachmentCounts(recording.imageFiles.filter { $0.lastPathComponent != localClip?.filename })
+  var text = "[\(parts.joined(separator: " · "))]\n\n\(transcript)"
+  if let localClip { text += "\n\n" + localClip.note(in: recording.folder) }
+  return text
 }
 
 /// "2 images", "1 video": what a message carries, for its tag and the Sent toast.
@@ -1057,12 +1071,19 @@ final class Voice {
   }
 
   private func finishPendingCapture(for folder: URL) {
-    guard let pending = pendingCaptures[folder],
-      !pending.capture.isCapturing, !pending.capture.isRecordingClip else { return }
-    pendingCaptures.removeValue(forKey: folder)
-    if let saved = Store.load(folder) {
-      complete(saved, lookup: pending.lookup, shouldSend: pending.shouldSend)
+    guard let pending = pendingCaptures[folder], !pending.capture.isCapturing else { return }
+    guard var saved = Store.load(folder) else {
+      pendingCaptures.removeValue(forKey: folder)
+      return
     }
+    if pending.capture.isRecordingClip {
+      guard pending.shouldSend, T3.usesLocalServer, let target = saved.meta.target,
+        !Desktop.isAddress(target), let clip = pending.capture.preparingClip else { return }
+      saved.meta.localClip = clip
+      saved.meta.images.append(clip.filename)
+    }
+    pendingCaptures.removeValue(forKey: folder)
+    complete(saved, lookup: pending.lookup, shouldSend: pending.shouldSend)
   }
 
   private func captured(_ file: URL?, for folder: URL) {
@@ -1075,7 +1096,16 @@ final class Voice {
       resizePill()
       return
     }
-    guard pendingCaptures[folder] != nil else { return }
+    guard pendingCaptures[folder] != nil else {
+      if let file {
+        deliveryQueue.async {
+          guard var saved = Store.load(folder), saved.meta.localClip?.filename == file.lastPathComponent else { return }
+          saved.meta.localClip?.compressionFinished = true
+          try? saved.save()
+        }
+      }
+      return
+    }
     if let file, var saved = Store.load(folder) {
       saved.meta.images.append(file.lastPathComponent)
       try? saved.save()
@@ -1090,7 +1120,9 @@ final class Voice {
       Events.add(folder, "button.clip", ["clip": "\(model.clip)"])
       if screenshot.isRecordingClip { return stopClip() }
       model.clip = .recording
-      screenshot.startClip(into: folder) { [self] file in
+      screenshot.startClip(into: folder, onPreparing: { [self] in
+        finishPendingCapture(for: folder)
+      }) { [self] file in
         if recording?.folder == folder { model.clip = .none }
         captured(file, for: folder)
       }

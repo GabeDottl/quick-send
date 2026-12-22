@@ -106,6 +106,20 @@ check(!fm0.fileExists(atPath: clipped.folder.appendingPathComponent("clip-1.mov"
   && Store.load(clipped.folder)?.meta.images == ["shot-1.png"],
   "20a. screen recordings go after 3 days; the message and its screenshots stay")
 
+var linkedClip = try Store.create(status: .sent, kind: .voice, at: Date().addingTimeInterval(-4 * 24 * 3600))
+linkedClip.meta.images = ["clip-1.mov"]
+linkedClip.meta.localClip = LocalClip(filename: "clip-1.mov", bytes: 100_000)
+try linkedClip.save()
+try Data([1]).write(to: linkedClip.imageFiles[0])
+Store.purge()
+check(fm0.fileExists(atPath: linkedClip.imageFiles[0].path)
+  && Store.load(linkedClip.folder)?.meta.localClip == linkedClip.meta.localClip,
+  "A video referenced by local path stays available with the dictation")
+check(T3.usesLocalServer, "The standard local T3 server may receive video paths")
+Config.current.t3Origin = "http://127.0.0.1:47123"
+check(!T3.usesLocalServer, "Alternate local ports may be tunnels and keep file uploads")
+Config.current.t3Origin = Config().t3Origin
+
 print("Scenario: speech engine selection and fallback")
 let fm = FileManager.default
 func script(_ name: String, _ body: String) -> String {
@@ -307,10 +321,15 @@ print("Scenario: Send during a screen recording (it crashed the app once)")
 let clipper = Screenshot()
 let clipFolder = shotFile!.deletingLastPathComponent().appendingPathComponent("clip-run")
 try fm.createDirectory(at: clipFolder, withIntermediateDirectories: true)
-let (clipped2, onMain, recordingUntilDone): (URL?, Bool, Bool) = await withCheckedContinuation { done in
+let (clipped2, onMain, recordingUntilDone, earlyClip): (URL?, Bool, Bool, LocalClip?) = await withCheckedContinuation { done in
   var stillRecording = true
-  clipper.startClip(into: clipFolder) { file in
-    done.resume(returning: (file, Thread.isMainThread, stillRecording))
+  var readableBeforeCompression: LocalClip?
+  clipper.startClip(into: clipFolder, onPreparing: {
+    if let clip = clipper.preparingClip, Events.bytes(clipFolder.appendingPathComponent(clip.filename)) > 0 {
+      readableBeforeCompression = clip
+    }
+  }) { file in
+    done.resume(returning: (file, Thread.isMainThread, stillRecording, readableBeforeCompression))
   }
   DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
     clipper.stopClip()
@@ -327,6 +346,14 @@ if let clipped2, let clipTrack = try await AVURLAsset(url: clipped2).loadTracks(
 }
 check(clipped2 != nil && !clipper.isRecordingClip && clipWidth == 1280,
   "48. stopping saves the clip, shrunk to 1280 wide (\(Int(clipWidth)))")
+check(earlyClip?.filename == clipped2?.lastPathComponent && earlyClip != nil
+  && clipper.preparingClip == nil, "A readable original and the compressed clip share the advertised path")
+var reference = LocalClip(filename: "clip-1.mov", bytes: 169_980_034)
+check(reference.estimateSeconds == 25 && reference.note(in: clipFolder).contains("clip-1.mov"),
+  "The observed game clip produces a rounded, conservative estimate and an exact path")
+reference.compressionFinished = true
+check(!reference.note(in: clipFolder).contains("roughly"),
+  "A path shared after encoding finishes omits the preparation estimate")
 try? fm.removeItem(at: clipFolder)
 
 print("Scenario: Control+1 takes the whole screen without the mouse")

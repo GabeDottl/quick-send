@@ -8,6 +8,25 @@ import Foundation
 
 enum Kind: String { case text, voice }
 
+struct LocalClip: Codable, Equatable {
+  let filename: String
+  let estimateSeconds: Int
+  var compressionFinished = false
+
+  init(filename: String, bytes: Int64) {
+    self.filename = filename
+    // The 170 MB game capture took 19 s. Round up from a conservative 8 MB/s.
+    estimateSeconds = max(5, Int(ceil(Double(bytes) / 40_000_000)) * 5)
+  }
+
+  func note(in folder: URL) -> String {
+    let path = folder.appendingPathComponent(filename).path
+    let location = "Screen recording on this Mac: `\(path)`. The local copy is kept for 30 days."
+    guard !compressionFinished else { return location }
+    return location + " The original is readable now. Quick Send prepares a smaller copy at the same path (roughly \(estimateSeconds) seconds from the end of capture)."
+  }
+}
+
 struct Meta: Codable, Equatable {
   enum Status: String, Codable {
     case recording, recorded, transcribed, sent, failed, cancelled
@@ -30,6 +49,7 @@ struct Meta: Codable, Equatable {
   var desktopDeliveryPending: Bool { desktopReceipt == "queued" || desktopReceipt == "accepted" }
   var dispatchKey: String?
   var images: [String] = []
+  var localClip: LocalClip?
   /// Seconds of audio, set when recording stops or is recovered.
   var duration: Double?
   var sentAt: Date?
@@ -149,11 +169,16 @@ enum Store {
       let elapsed = now.timeIntervalSince(recording.meta.createdAt)
       if elapsed > age {
         try? FileManager.default.removeItem(at: recording.folder)
-      } else if elapsed > clipRetention, recording.meta.images.contains(where: { $0.hasSuffix(".mov") }) {
-        for clip in recording.meta.images where clip.hasSuffix(".mov") {
+      } else if elapsed > clipRetention {
+        // A path shared in a T3 message has no server copy. Keep it with the dictation.
+        let expired = recording.meta.images.filter {
+          $0.hasSuffix(".mov") && $0 != recording.meta.localClip?.filename
+        }
+        guard !expired.isEmpty else { continue }
+        for clip in expired {
           try? FileManager.default.removeItem(at: recording.folder.appendingPathComponent(clip))
         }
-        recording.meta.images.removeAll { $0.hasSuffix(".mov") }
+        recording.meta.images.removeAll { expired.contains($0) }
         try? recording.save()
       }
     }

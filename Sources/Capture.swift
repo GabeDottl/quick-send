@@ -15,12 +15,13 @@ final class Screenshot {
   /// A screen recording in progress; screenshots can still be taken while it runs.
   private var clip: Process?
   private var clipStopRequested = false
+  private(set) var preparingClip: LocalClip?
   var isRecordingClip: Bool { clip != nil }
 
   /// Records the display under the pointer until `stopClip`, with no UI of its own, so the pill
   /// stays up and another screen recorder can run at the same time. No sound: the voice
   /// recording keeps the mic.
-  func startClip(into folder: URL, completion: @escaping (URL?) -> Void) {
+  func startClip(into folder: URL, onPreparing: (() -> Void)? = nil, completion: @escaping (URL?) -> Void) {
     guard clip == nil else { return }
     clipStopRequested = false
     let file = Self.nextFile(in: folder, prefix: "clip", ext: "mov")
@@ -39,12 +40,18 @@ final class Screenshot {
         self?.clip = nil
         return completion(nil)
       }
-      // Still recording as far as Send is concerned until the smaller copy is in place.
-      // On the main actor: the completion closes windows, and AppKit off the main thread
-      // crashes the app (it did, on Send during a clip).
+      // The native recorder has closed the file. Readers can open it before encoding finishes.
+      let capture = self
+      let bytes = Events.bytes(file)
+      if bytes > 0 {
+        capture?.preparingClip = LocalClip(filename: file.lastPathComponent, bytes: Int64(bytes))
+        onPreparing?()
+      }
+      // Keep the capture alive until the main-actor completion, even if its message went out.
       Task { @MainActor in
         await Self.shrink(file)
-        self?.clip = nil
+        capture?.preparingClip = nil
+        capture?.clip = nil
         completion(file)
       }
     }
@@ -207,7 +214,10 @@ final class Screenshot {
     Events.add(folder, "shrink.start", ["file": file.lastPathComponent, "bytes": before, "bitrate": bitrate])
     do {
       let size = try await reencode(file, to: small, width: 1280, bitrate: bitrate)
-      _ = try FileManager.default.replaceItemAt(file, withItemAt: small)
+      // Both paths share a directory. Atomic replacement keeps the advertised path readable.
+      guard rename(small.path, file.path) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
       Events.add(folder, "shrink.end", [
         "bytesBefore": before, "bytesAfter": Events.bytes(file), "ms": Events.ms(since: started),
         "width": Int(size.width), "height": Int(size.height), "bitrate": bitrate,

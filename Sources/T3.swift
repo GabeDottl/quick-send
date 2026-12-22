@@ -37,6 +37,11 @@ func run(_ path: String, _ arguments: [String], stdin: String? = nil) throws -> 
 
 enum T3 {
   static var origin: String { Config.current.t3Origin }
+
+  // Alternate endpoints can be SSH tunnels even when their hostname is loopback.
+  static var usesLocalServer: Bool { origin == Config().t3Origin }
+
+  static let maxFileBytes = 50 * 1024 * 1024
   static let cli = "\(NSHomeDirectory())/.local/bin/t3"
   static var database: String { expand(Config.current.t3Database).path }
   static let tokenFile = FileManager.default.urls(
