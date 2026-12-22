@@ -281,6 +281,26 @@ check(frames.map(\.lastPathComponent) == ["clip-2-at-0m00s.jpg", "clip-2-at-0m05
   "44. a 12 s clip sends three frames, named by time (\(frames.map(\.lastPathComponent)))")
 check(frames.allSatisfy { NSImage(contentsOf: $0) != nil }, "45. the frames are readable images")
 
+print("Scenario: an audio clip is cut from the one voice recording")
+let voiceFile = Store.root.appendingPathComponent("voice-cut.wav")
+let voiceWriter = try WAVWriter(voiceFile)
+func samples(_ value: Int16, _ count: Int) { [Int16](repeating: value, count: count).withUnsafeBufferPointer { voiceWriter.append($0) } }
+samples(1, 16_000)                     // 1 s before the mic button
+let soundFrom = voiceWriter.position
+samples(7, 8_000)                      // 0.5 s marked as the audio clip
+let soundTo = voiceWriter.position
+samples(2, 16_000)                     // 1 s after
+voiceWriter.close()
+let soundFile = Store.root.appendingPathComponent("sound-1.wav")
+try WAVWriter.cut(voiceFile, from: soundFrom, to: soundTo, into: soundFile)
+let soundData = try Data(contentsOf: soundFile)
+let soundSamples = soundData.dropFirst(44).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+check(soundFrom == 16_000 && soundTo == 24_000, "49. the mic button marks sample positions (\(soundFrom)..\(soundTo))")
+check(soundSamples.count == 8_000 && soundSamples.allSatisfy { $0 == 7 },
+  "50. the audio clip holds exactly the marked stretch, nothing before or after")
+check(WAVWriter.repairHeader(soundFile).map { abs($0 - 0.5) < 0.001 } == true && Screenshot.isSound(soundFile),
+  "51. the audio clip is a valid 0.5 s WAV, told apart as a sound")
+
 print("Scenario: Send during a screen recording (it crashed the app once)")
 // A real 2 s recording of the screen, into a temp folder. The completion closes the pill in the
 // app, so it must run on the main thread: off it, AppKit killed the app mid-dictation.

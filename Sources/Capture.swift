@@ -152,10 +152,13 @@ final class Screenshot {
     }
   }
 
-  static func nextFile(in folder: URL, prefix: String = "shot", ext: String = "png") -> URL {
+  /// `reserved`: names taken but not yet on disk (audio clips are written when recording stops).
+  static func nextFile(in folder: URL, prefix: String = "shot", ext: String = "png", reserved: [URL] = [])
+    -> URL
+  {
     var index = 1
     var file = folder.appendingPathComponent("\(prefix)-1.\(ext)")
-    while FileManager.default.fileExists(atPath: file.path) {
+    while FileManager.default.fileExists(atPath: file.path) || reserved.contains(file) {
       index += 1
       file = folder.appendingPathComponent("\(prefix)-\(index).\(ext)")
     }
@@ -163,6 +166,9 @@ final class Screenshot {
   }
 
   static func isClip(_ file: URL) -> Bool { file.pathExtension == "mov" }
+
+  /// An audio clip cut from the voice recording (sound-N.wav); the recording itself is audio.wav.
+  static func isSound(_ file: URL) -> Bool { file.pathExtension == "wav" }
 
   /// Re-encodes a clip in place at 1280 wide and `clipBitrate` (2 Mbit/s by default): a
   /// Retina recording runs about 10 Mbit/s, and Apple's presets keep that on game motion.

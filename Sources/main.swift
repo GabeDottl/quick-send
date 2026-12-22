@@ -71,7 +71,7 @@ func deliver(_ recording: Recording, engine: String? = nil) {
           Screenshot.isClip(file)
             ? [T3.Image(file: file, mimeType: "video/quicktime")]
               + Screenshot.frames(of: file).map { T3.Image(file: $0, mimeType: "image/jpeg") }
-            : [T3.Image(file: file, mimeType: "image/png")]
+            : [T3.Image(file: file, mimeType: Screenshot.isSound(file) ? "audio/wav" : "image/png")]
         }
       try T3.send(messageText(recording), images: images, to: threadId, events: recording.folder)
       recording.meta.status = .sent
@@ -133,8 +133,9 @@ func messageText(_ recording: Recording) -> String {
 /// "2 images", "1 video": what a message carries, for its tag and the Sent toast.
 func attachmentCounts(_ files: [URL]) -> [String] {
   let clips = files.filter(Screenshot.isClip).count
-  let images = files.count - clips
-  return [(images, "image"), (clips, "video")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+  let sounds = files.filter(Screenshot.isSound).count
+  let images = files.count - clips - sounds
+  return [(images, "image"), (clips, "video"), (sounds, "audio clip")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
 }
 
 // MARK: Screenshots
@@ -147,9 +148,17 @@ struct Thumbnails: View {
     HStack(spacing: 8) {
       ForEach(files, id: \.self) { file in
         ZStack(alignment: .topTrailing) {
-          Image(nsImage: Screenshot.preview(file) ?? NSImage())
-            .resizable()
-            .aspectRatio(contentMode: .fill)
+          Group {
+            if Screenshot.isSound(file) {
+              Image(systemName: "waveform").font(.system(size: 15, weight: .semibold))
+                .foregroundColor(Color(red: 0.35, green: 0.8, blue: 0.95))
+                .frame(width: 52, height: 34).background(Color(white: 0.2))
+            } else {
+              Image(nsImage: Screenshot.preview(file) ?? NSImage())
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+            }
+          }
             .frame(width: 52, height: 34)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.35), lineWidth: 1))
@@ -485,11 +494,14 @@ final class PillModel: ObservableObject {
   /// The screen recording: none, recording, or saving (stopped, being shrunk).
   enum Clip { case none, recording, saving }
   @Published var clip = Clip.none
+  /// An audio clip is being marked: the mic button is red.
+  @Published var sound = false
 
   func reset() {
     bars = [CGFloat](repeating: 0, count: Self.barCount)
     shots = []
     clip = .none
+    sound = false
     error = nil
   }
 }
@@ -499,6 +511,7 @@ struct PillView: View {
   let cancel: () -> Void
   let screenshot: () -> Void
   let clip: () -> Void
+  let sound: () -> Void
   let finish: () -> Void
   let remove: (URL) -> Void
 
@@ -543,6 +556,10 @@ struct PillView: View {
             .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
             .help("Saving the screen recording")
         }
+        sideButton(
+          model.sound ? "stop.fill" : "mic.fill",
+          help: model.sound ? "End the audio clip" : "Mark an audio clip to attach",
+          active: model.sound, action: sound)
       }
     }
     .padding(6)
@@ -602,6 +619,7 @@ final class Voice {
         model: model, cancel: { [unowned self] in cancel() },
         screenshot: { [unowned self] in capture(clip: false) },
         clip: { [unowned self] in capture(clip: true) },
+        sound: { [unowned self] in toggleSound() },
         finish: { [unowned self] in finish() },
         remove: { [unowned self] in removeShot($0) }))
     hostingView = view
@@ -780,6 +798,9 @@ final class Voice {
     pill.orderOut(nil)
     defer { recording = nil }
     guard var recording else { return nil }
+    cutSounds(recording)
+    // A clip that could not be cut is dropped rather than sent as a missing file.
+    model.shots.removeAll { Screenshot.isSound($0) && !FileManager.default.fileExists(atPath: $0.path) }
     recording.meta.images = model.shots.map(\.lastPathComponent)
     recording.meta.duration = duration
     return recording
@@ -865,6 +886,42 @@ final class Voice {
     }
   }
 
+  /// Audio clips: stretches of the one voice recording, marked by sample position and cut out
+  /// when recording stops. `soundStart` is set while one is open.
+  private var sounds: [(file: URL, from: Int, to: Int?)] = []
+
+  private func toggleSound() {
+    guard let folder = recording?.folder, let writer else { return }
+    let at = writer.position
+    if let open = sounds.indices.last, sounds[open].to == nil {
+      sounds[open].to = at
+      model.sound = false
+      Events.add(folder, "sound.stop", ["file": sounds[open].file.lastPathComponent, "second": Double(at) / Double(WAVWriter.sampleRate)])
+      return
+    }
+    let file = Screenshot.nextFile(in: folder, prefix: "sound", ext: "wav", reserved: sounds.map(\.file))
+    sounds.append((file, at, nil))
+    model.sound = true
+    model.shots.append(file)
+    recording?.meta.images = model.shots.map(\.lastPathComponent)
+    try? recording?.save()
+    Events.add(folder, "sound.start", ["file": file.lastPathComponent, "second": Double(at) / Double(WAVWriter.sampleRate)])
+    resizePill()
+  }
+
+  /// After the WAV is closed: writes each marked stretch; one still open runs to the end.
+  private func cutSounds(_ recording: Recording) {
+    for sound in sounds {
+      do {
+        try WAVWriter.cut(recording.audio, from: sound.from, to: sound.to ?? Int.max / 4, into: sound.file)
+        Events.add(recording.folder, "sound.saved", ["file": sound.file.lastPathComponent, "bytes": Events.bytes(sound.file)])
+      } catch {
+        Events.add(recording.folder, "sound.failed", ["file": sound.file.lastPathComponent, "error": "\(error)"])
+      }
+    }
+    sounds = []
+  }
+
   /// Stopping shows at once; saving the smaller copy takes a few seconds more.
   private func stopClip() {
     Events.add(recording?.folder, "clip.stop", ["clip": "\(model.clip)"])
@@ -877,6 +934,10 @@ final class Voice {
   private var finishAfterCapture = false
 
   private func removeShot(_ file: URL) {
+    if let index = sounds.firstIndex(where: { $0.file == file }) {
+      if sounds[index].to == nil { model.sound = false }
+      sounds.remove(at: index)
+    }
     model.shots.removeAll { $0 == file }
     try? FileManager.default.removeItem(at: file)
     recording?.meta.images = model.shots.map(\.lastPathComponent)

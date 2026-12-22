@@ -160,6 +160,15 @@ final class WAVWriter {
   static let sampleRate = 16_000
   private let handle: FileHandle
   private var lastSync = Date()
+  private let lock = NSLock()
+  private var written = 0
+
+  /// Samples written so far; read from the main thread while the audio thread appends.
+  var position: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return written
+  }
 
   init(_ url: URL) throws {
     FileManager.default.createFile(atPath: url.path, contents: WAVWriter.header(dataBytes: 0))
@@ -169,6 +178,9 @@ final class WAVWriter {
 
   func append(_ samples: UnsafeBufferPointer<Int16>) {
     handle.write(Data(buffer: samples))
+    lock.lock()
+    written += samples.count
+    lock.unlock()
     if Date().timeIntervalSince(lastSync) >= 1 {
       try? handle.synchronize()
       lastSync = Date()
@@ -184,6 +196,16 @@ final class WAVWriter {
     try? handle.synchronize()
     try? handle.close()
     return WAVWriter.seconds(dataBytes)
+  }
+
+  /// Copies samples `from..<to` of a finished WAV into a WAV of its own: an audio clip cut
+  /// from the one recording, so nothing is recorded twice.
+  static func cut(_ source: URL, from: Int, to: Int, into file: URL) throws {
+    let audio = try Data(contentsOf: source)
+    let start = min(44 + from * 2, audio.count)
+    let end = min(44 + to * 2, audio.count)
+    guard end > start else { throw Failure("the audio clip is empty") }
+    try (header(dataBytes: UInt32(end - start)) + audio[start..<end]).write(to: file)
   }
 
   static func seconds(_ dataBytes: UInt32) -> Double { Double(dataBytes) / Double(sampleRate * 2) }
