@@ -1,4 +1,4 @@
-// T3 Quick Send: global hotkeys that message T3 threads without leaving the current app.
+// Quick Send: global hotkeys that message coding sessions from any app.
 //   Control+Shift+Space  floating text box; Enter sends to the text target.
 //   Control+Space        voice: press to record, press again (or ✓) to send; X or Escape cancels.
 // Both can attach screenshots. Every message is saved under Store.root before it is sent, and
@@ -12,10 +12,58 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// The thread a hotkey sends to: "last" means the thread last viewed in T3.
-func target(for kind: Kind) throws -> String {
-  let value = kind == .text ? Config.current.textTarget : Config.current.voiceTarget
+func configuredTarget(for kind: Kind) -> String {
+  kind == .text ? Config.current.textTarget : Config.current.voiceTarget
+}
+
+func resolveTarget(for kind: Kind) throws -> String {
+  let value = configuredTarget(for: kind)
+  if Desktop.isAddress(value) { return try Desktop.resolve(value) }
   return value == "last" ? try T3.lastVisitedThread() : value
+}
+
+func targetTitle(_ address: String) throws -> String? {
+  if Desktop.isAddress(address) { return try Desktop.label(address) }
+  return T3.title(of: address)
+}
+
+/// Starts on the hotkey and lets capture continue while Desktop metadata is read.
+final class DesktopLookup {
+  private let group = DispatchGroup()
+  private var resolved: Result<(address: String, title: String), Error> =
+    .failure(Failure("Desktop destination lookup did not finish."))
+
+  init(_ selector: String) {
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      self.resolved = Result {
+        let address = try Desktop.resolve(selector)
+        return (address, try Desktop.label(address))
+      }
+      self.group.leave()
+    }
+  }
+
+  func notify(_ completion: @escaping () -> Void) {
+    group.notify(queue: .main, execute: completion)
+  }
+
+  func result() -> Result<(address: String, title: String), Error> {
+    group.wait()
+    return resolved
+  }
+}
+
+func pinTarget(_ lookup: DesktopLookup, on recording: inout Recording) {
+  switch lookup.result() {
+  case .success(let destination):
+    recording.meta.target = destination.address
+    recording.meta.dispatchKey = UUID().uuidString
+    recording.meta.targetTitle = destination.title
+    recording.meta.targetError = nil
+  case .failure(let error):
+    recording.meta.targetError = error.localizedDescription
+  }
 }
 
 // MARK: Delivery
@@ -25,13 +73,40 @@ let deliveryQueue = DispatchQueue(label: "quick-send.delivery")
 /// Takes a saved message as far as it can go: transcribe if needed, resolve the target, send.
 /// Every step is written to meta.json first, so a failure leaves a retryable record.
 /// `engine` overrides the selected speech engine for this one delivery.
-func deliver(_ recording: Recording, engine: String? = nil) {
+func deliver(_ recording: Recording, engine: String? = nil, desktopLookup: DesktopLookup? = nil,
+  fromHistory: Bool = false, retarget: String? = nil) {
   Events.add(recording.folder, "deliver.queued", [
     "status": recording.meta.status.rawValue, "engine": engine ?? "selected",
     "hasTranscript": recording.meta.transcript != nil, "attachments": recording.meta.images,
   ])
   deliveryQueue.async {
-    var recording = recording
+    guard var latest = Store.load(recording.folder) else { return }
+    if fromHistory {
+      if latest.meta.desktopDeliveryPending && retarget == nil { return }
+      if (latest.meta.status == .sent) != (recording.meta.status == .sent) { return }
+      if latest.meta.status == .sent || latest.meta.status == .cancelled {
+        latest.meta.status = latest.meta.transcript == nil ? .recorded : .transcribed
+      }
+      if retarget != nil || recording.meta.status == .sent {
+        latest.meta.dispatchKey = UUID().uuidString
+        latest.meta.desktopReceipt = nil
+        latest.meta.desktopMessageID = nil
+      }
+      if let retarget {
+        latest.meta.targetError = nil
+        latest.meta.target = retarget
+        latest.meta.targetTitle = nil
+      }
+      latest.meta.recovered = false
+      try? latest.save()
+    } else if latest.meta.status == .sent {
+      return
+    }
+    var recording = latest
+    if let desktopLookup {
+      pinTarget(desktopLookup, on: &recording)
+      try? recording.save()
+    }
     func fail(_ step: Meta.Step, _ error: Error) {
       recording.meta.status = .failed
       recording.meta.failedStep = step
@@ -53,18 +128,40 @@ func deliver(_ recording: Recording, engine: String? = nil) {
     }
     do {
       let kind = Kind(rawValue: recording.meta.kind) ?? .voice
-      let how =
-        recording.meta.target != nil
-        ? "saved with the recording"
-        : (kind == .text ? Config.current.textTarget : Config.current.voiceTarget) == "last"
-          ? "last viewed thread in T3" : "fixed thread in config"
-      let threadId = try recording.meta.target ?? target(for: kind)
+      let how = recording.meta.target != nil ? "saved with the recording" : "configured target"
+      if let error = recording.meta.targetError { throw Failure(error) }
+      if recording.meta.target == nil && Desktop.isAddress(configuredTarget(for: kind)) {
+        throw Failure("Open a new Quick Send draft to select a Desktop destination.")
+      }
+      let threadId = try recording.meta.target ?? resolveTarget(for: kind)
       recording.meta.target = threadId
-      recording.meta.targetTitle = T3.title(of: threadId)
+      if recording.meta.targetTitle == nil { recording.meta.targetTitle = try targetTitle(threadId) }
       try? recording.save()
       Events.add(recording.folder, "target", [
         "thread": threadId, "title": recording.meta.targetTitle ?? "unknown", "how": how,
       ])
+      if Desktop.isAddress(threadId) {
+        guard recording.meta.images.isEmpty else {
+          throw Failure("Desktop delivery supports text only. Your attachments are saved in Dictations.")
+        }
+        let key = recording.meta.dispatchKey ?? UUID().uuidString
+        recording.meta.dispatchKey = key
+        try recording.save()
+        let receipt = try Desktop.send(messageText(recording), to: threadId, key: key)
+        recording.meta.desktopReceipt = receipt.state
+        recording.meta.desktopMessageID = receipt.id
+        recording.meta.status = .sent
+        recording.meta.sentAt = Date()
+        recording.meta.failedStep = nil
+        recording.meta.error = nil
+        try recording.save()
+        Events.add(recording.folder, "desktop.receipt", ["thread": threadId, "state": receipt.state, "messageID": receipt.id])
+        DispatchQueue.main.async {
+          Toast.show("\(receipt.state.capitalized) for \(recording.meta.targetTitle ?? threadId)")
+          history.refresh()
+        }
+        return
+      }
       // A clip goes with still frames the model can see; the video is there to dig into.
       let images = recording.imageFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
         .flatMap { file in
@@ -97,7 +194,15 @@ func deliver(_ recording: Recording, engine: String? = nil) {
 /// Retry from the history: transcribe and save for review, so the card can offer Send.
 func transcribeOnly(_ recording: Recording, engine: String? = nil) {
   deliveryQueue.async {
-    var recording = recording
+    guard var recording = Store.load(recording.folder), !recording.meta.desktopDeliveryPending else { return }
+    if recording.meta.desktopReceipt != nil {
+      recording.meta.dispatchKey = UUID().uuidString
+      recording.meta.desktopReceipt = nil
+      recording.meta.desktopMessageID = nil
+    }
+    recording.meta.recovered = false
+    recording.meta.transcript = nil
+    try? recording.save()
     do {
       try recording.transcribe(engine: engine)
       DispatchQueue.main.async {
@@ -362,9 +467,29 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     ])
   }
 
+  private var desktopLookup: DesktopLookup?
+  private var lookingUpDesktop = false
+
   func show() {
-    let title = (try? target(for: .text)).flatMap(T3.title(of:)) ?? "T3"
-    field.placeholderString = "Message \(title)"
+    let selector = configuredTarget(for: .text)
+    if Desktop.isAddress(selector) {
+      if desktopLookup == nil || (field.stringValue.isEmpty && draft == nil) {
+        let lookup = DesktopLookup(selector)
+        desktopLookup = lookup
+        lookingUpDesktop = true
+        field.placeholderString = "Finding Desktop destination…"
+        lookup.notify { [weak self] in
+          guard let self, self.desktopLookup === lookup else { return }
+          self.lookingUpDesktop = false
+          let destination = try? lookup.result().get()
+          self.field.placeholderString = destination.map { "Message \($0.title)" }
+            ?? "Desktop destination unavailable"
+        }
+      }
+    } else {
+      let title = (try? resolveTarget(for: .text)).flatMap(T3.title(of:)) ?? "T3"
+      field.placeholderString = "Message \(title)"
+    }
     layoutThumbnails()
     if let screen = NSScreen.main?.visibleFrame {
       panel.setFrameOrigin(NSPoint(x: screen.midX - 320, y: screen.minY + screen.height * 0.68))
@@ -483,10 +608,16 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     let message = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     Events.add(draft?.folder, "text.send", ["chars": message.count, "attachments": draft?.meta.images ?? []])
     guard !message.isEmpty || !(draft?.meta.images.isEmpty ?? true) else { return }
+    guard !lookingUpDesktop else {
+      Toast.show("Finding Desktop destination. Try Send again in a moment.")
+      return
+    }
     guard var recording = draft ?? (try? Store.create(status: .recording, kind: .text)) else {
       NSSound(named: "Basso")?.play()
       return
     }
+    if let desktopLookup { pinTarget(desktopLookup, on: &recording) }
+    self.desktopLookup = nil
     recording.meta.transcript = message
     recording.meta.status = .transcribed
     try? recording.save()
@@ -623,6 +754,7 @@ final class Voice {
   private let health = MicHealth()
   private var writer: WAVWriter?
   private var recording: Recording?
+  private var desktopLookup: DesktopLookup?
   private var escapeHotKey: EventHotKeyRef?
   private var hostingView: NSHostingView<PillView>?
 
@@ -668,15 +800,21 @@ final class Voice {
     default:
       NSSound(named: "Basso")?.play()
       Toast.show(
-        "Microphone is off for T3 Quick Send.\nTurn it on in System Settings > Privacy & Security > Microphone.",
+        "Microphone is off for Quick Send.\nTurn it on in System Settings > Privacy & Security > Microphone.",
         isError: true)
       return
     }
-    let recording: Recording
+    let selector = configuredTarget(for: .voice)
+    desktopLookup = Desktop.isAddress(selector) ? DesktopLookup(selector) : nil
+    var recording: Recording
     let writer: WAVWriter
     do {
       recording = try Store.create(status: .recording, kind: .voice)
       writer = try WAVWriter(recording.audio)
+      if desktopLookup != nil {
+        recording.meta.targetError = "Desktop lookup was interrupted. Open a new draft to select a destination."
+        try recording.save()
+      }
     } catch {
       log("could not create a recording: \(error)")
       NSSound(named: "Basso")?.play()
@@ -864,8 +1002,18 @@ final class Voice {
     guard var recording = stop() else { return }
     recording.meta.status = .cancelled
     // Remember the thread in view, so a later Recover sends where it would have gone.
-    recording.meta.target = try? target(for: .voice)
+    let lookup = desktopLookup
+    desktopLookup = nil
+    if lookup == nil { recording.meta.target = try? resolveTarget(for: .voice) }
     try? recording.save()
+    if let lookup {
+      let folder = recording.folder
+      deliveryQueue.async {
+        guard var saved = Store.load(folder), saved.meta.status == .cancelled else { return }
+        pinTarget(lookup, on: &saved)
+        try? saved.save()
+      }
+    }
     NSSound(named: "Bottle")?.play()
     history.refresh()
     Toast.show("Canceled, saved to Dictations", action: ("Recover", { history.showMenu() }))
@@ -888,10 +1036,12 @@ final class Voice {
     guard var recording = stop() else { return }
     recording.meta.status = .recorded
     // The target is the thread in view now, not whenever transcription ends.
-    recording.meta.target = try? target(for: .voice)
+    let lookup = desktopLookup
+    desktopLookup = nil
+    if lookup == nil { recording.meta.target = try? resolveTarget(for: .voice) }
     try? recording.save()
     NSSound(named: "Pop")?.play()
-    deliver(recording)
+    deliver(recording, desktopLookup: lookup)
   }
 
   private func capture(clip: Bool) {

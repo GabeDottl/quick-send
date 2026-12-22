@@ -7,6 +7,7 @@ struct Config: Codable {
   /// "last" (the thread last viewed in T3) or a thread id, per hotkey.
   var textTarget = "last"
   var voiceTarget = "last"
+  var messageAgent = "~/.local/bin/message-agent"
   /// "deepgram", "apple" or "command".
   var speechEngine = "deepgram"
   var deepgramModel = "nova-3"
@@ -37,6 +38,7 @@ struct Config: Codable {
     let d = Config()
     textTarget = try c.decodeIfPresent(String.self, forKey: .textTarget) ?? d.textTarget
     voiceTarget = try c.decodeIfPresent(String.self, forKey: .voiceTarget) ?? d.voiceTarget
+    messageAgent = try c.decodeIfPresent(String.self, forKey: .messageAgent) ?? d.messageAgent
     speechEngine = try c.decodeIfPresent(String.self, forKey: .speechEngine) ?? d.speechEngine
     deepgramModel = try c.decodeIfPresent(String.self, forKey: .deepgramModel) ?? d.deepgramModel
     deepgramKeyFile = try c.decodeIfPresent(String.self, forKey: .deepgramKeyFile) ?? d.deepgramKeyFile

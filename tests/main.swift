@@ -360,6 +360,61 @@ let small = Screenshot.fitForUpload(keyShot ?? bigPNG, limit: Int.max)
 check(small.mimeType == "image/png", "54. a screenshot under the limit goes as the PNG, untouched")
 try? fm.removeItem(at: bigFolder)
 
+print("Scenario: last viewed uses Desktop navigation, not activity")
+let routing = Store.root.appendingPathComponent("routing")
+try FileManager.default.createDirectory(at: routing, withIntermediateDirectories: true)
+let first = "00000000-0000-4000-8000-000000000001"
+let second = "00000000-0000-4000-8000-000000000002"
+let codexDB = routing.appendingPathComponent("state_5.sqlite").path
+let navigationDB = routing.appendingPathComponent(".codex-global-state.sqlite").path
+try run("/usr/bin/sqlite3", [codexDB, """
+  create table threads (id, title, archived, originator, source, attached_thread_parent_id);
+  insert into threads values ('\(first)', 'Desktop', 0, 'Codex Desktop', 'vscode', null);
+  insert into threads values ('\(second)', 'CLI', 0, 'Codex CLI', 'cli', null);
+  """])
+try run("/usr/bin/sqlite3", [navigationDB, """
+  create table settings (key, value);
+  insert into settings values ('desktop-last-route-v1', '{"route":"/local/\(first)"}');
+  """])
+check(try Desktop.resolve("codex:last-viewed", codexHome: routing) == "codex:" + first,
+  "Codex selects the Desktop thread in the saved route")
+try run("/usr/bin/sqlite3", [navigationDB, "update settings set value = '{\"route\":\"/c/\(first)\"}'"])
+check((try? Desktop.resolve("codex:last-viewed", codexHome: routing)) == nil,
+  "A saved regular chat route never resolves to a coding thread")
+check((try? Desktop.resolve("codex:" + second, codexHome: routing)) == nil,
+  "A fixed Codex ID must belong to a Desktop thread")
+
+let claudeRoot = routing.appendingPathComponent("claude")
+let claudeProfile = claudeRoot.appendingPathComponent(first).appendingPathComponent(second)
+try FileManager.default.createDirectory(at: claudeProfile, withIntermediateDirectories: true)
+try JSONSerialization.data(withJSONObject: [
+  "lastKnownAccountUuid": first, "lastActiveOrgUuid": second,
+]).write(to: routing.appendingPathComponent("config.json"))
+for (id, focused, active) in [(first, 200, 200), (second, 100, 300)] {
+  let localID = "local_" + id
+  try JSONSerialization.data(withJSONObject: [
+    "sessionId": localID, "cliSessionId": id, "title": "Fixture",
+    "lastFocusedAt": focused, "lastActivityAt": active,
+  ]).write(to: claudeProfile.appendingPathComponent(localID + ".json"))
+}
+check(try Desktop.resolve("claude:last-viewed", claudeHome: claudeRoot) == "claude:" + first,
+  "Claude prefers the session focused most recently even when another is more active")
+check(try Desktop.resolve("claude:local_" + second, claudeHome: claudeRoot) == "claude:" + second,
+  "Fixed Claude Desktop IDs are translated to native CLI UUIDs for delivery")
+
+let activity = """
+  {"id":"first","from":"human:quick-send","target":"codex:test","result":"retry"}
+  {"id":"second","from":"human:quick-send","target":"claude:test","result":"queued"}
+  {"id":"first","from":"human:quick-send","target":"codex:test","result":"failed","error":"unreachable"}
+  {"id":"third","from":"human:quick-send","target":"claude:test","result":"delivered"}
+  {"id":"fourth","from":"human:quick-send","target":"codex:test","result":"queued","route":"cx session send"}
+  """
+try activity.write(to: routing.appendingPathComponent("activity.jsonl"), atomically: true, encoding: .utf8)
+let receipts = Desktop.activity(for: ["first", "second", "third", "fourth"], inbox: routing)
+check(receipts["first"]?.error == "unreachable" && receipts["second"] == nil
+  && receipts["third"]?.outcome == "delivered" && receipts["fourth"]?.outcome == "tracker",
+  "Desktop history distinguishes delivery, failure, tracker handoff, and initial queueing")
+
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

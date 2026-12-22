@@ -23,12 +23,13 @@ cat > "$app/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>$label</string>
-  <key>CFBundleName</key><string>T3 Quick Send</string>
+  <key>CFBundleName</key><string>Quick Send</string>
+  <key>CFBundleDisplayName</key><string>Quick Send</string>
   <key>CFBundleExecutable</key><string>t3-quick-send</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$build</string>
   <key>LSUIElement</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Records voice messages for T3 Code when you press Control+Space.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Records voice messages when you press Control+Space.</string>
 </dict></plist>
 EOF
 # A stable signing identity keeps any macOS permission grant across rebuilds.

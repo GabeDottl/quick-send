@@ -1,6 +1,6 @@
-# T3 Quick Send
+# Quick Send
 
-Message your [T3 Code](https://t3.codes) threads from any app on your Mac. Press a hotkey, type or talk, add screenshots, and the message lands in a T3 thread as your own message.
+Send typed messages or dictation to [T3 Code](https://t3.codes), Codex Desktop or Claude Code Desktop from any app on your Mac. T3 also accepts screenshots, video clips and audio clips.
 
 Every message is saved to disk before it is sent, so a crash, a failed transcription or a stopped T3 server leaves it ready to retry.
 
@@ -8,21 +8,22 @@ Every message is saved to disk before it is sent, so a crash, a failed transcrip
 
 ## First-time setup
 
-1. **Install the tools.** You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and T3 Code, installed and running.
+1. **Install the tools.** You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and the desktop app you plan to send to.
 2. **Build and install.** Clone this repository and run `./install.sh` in it. The first run creates `~/Library/Application Support/T3 Quick Send/config.json` from `config.example.json`.
 3. **Get a Deepgram key (recommended).** [Deepgram](https://deepgram.com) is the default engine and the most accurate one here.
    - Sign up at [console.deepgram.com](https://console.deepgram.com) and create an API key.
    - New accounts get a $200 credit. It does not expire, needs no card, and covers about 700 hours of Nova-3 ([pricing](https://deepgram.com/pricing)).
    - Copy the key, then save it: `(umask 077; pbpaste > "$HOME/Library/Application Support/T3 Quick Send/deepgram-api-key")`. Setting `DEEPGRAM_API_KEY` in the environment works too.
    - To skip this, set `"speechEngine": "apple"`: Apple Speech is free and runs offline, but it gets names and jargon wrong more often.
-4. **Pick targets.** Both hotkeys send to the thread you last viewed in T3. To always send to one thread instead, see [Targets](#targets).
+4. **Pick targets.** Both hotkeys send to the thread you last viewed in T3. To pick a different destination, see [Targets](#targets).
 5. **Run `./install.sh` again** if you edited the config.
 6. **Grant permissions** when macOS asks:
    - Microphone, on your first Control+Space
    - Screen Recording, on your first screenshot
    - Accessibility is not needed.
 7. **Test it.**
-   - Open a T3 thread, press Control+Space, say a sentence, press Control+Space again.
+   - For Codex or Claude, follow the [Desktop smoke test](#testing).
+   - For T3, open a thread, press Control+Space, say a sentence, and press Control+Space again.
    - A toast reads "Sent to <thread>", and the message appears in that thread.
    - If not, see [Troubleshooting](#troubleshooting).
 
@@ -45,7 +46,13 @@ Voice messages start with a line like `[Voice dictation via Quick Send · 0:42 �
 Each hotkey has its own target in `config.json` (`textTarget`, `voiceTarget`):
 
 - `"last"`, the default: the thread you last viewed in T3, read from T3's local database.
-- A thread id: always that thread.
+- A bare T3 thread ID: always that T3 thread.
+- `"codex:last-viewed"` or `"claude:last-viewed"`: use the Desktop app’s navigation or focus state.
+- `"codex:<thread-id>"` or `"claude:<session-id>"`: pin a local Desktop destination. Claude also accepts its `local_…` Desktop ID.
+
+Desktop sends require the Message Agent CLI and its running delivery worker. Set `messageAgent` if its executable lives elsewhere. The text box previews the destination, and Quick Send saves the selected ID before sending so retries use the same destination. Desktop delivery accepts text and transcripts. Quick Send saves any attachments and reports a send error when that route cannot carry them. Dictations records the handoff receipt. A queued message is waiting for delivery. Opening Dictations checks Message Agent for delivery, failure, or handoff to the Desktop delivery queue. A handoff confirms the queue accepted the message. If destination lookup failed, copy the saved text from Dictations and open a new draft after viewing the intended thread.
+
+Codex uses the saved Desktop route, so open a local coding thread before triggering Quick Send. Claude uses the last focus time on a local Desktop session. Activity timestamps do not choose the target.
 
 To find a thread id, list recent threads:
 
@@ -107,7 +114,8 @@ Other apps can drive these actions by posting the distributed notification `<bun
 
 | Key | Default | Meaning |
 |---|---|---|
-| `textTarget`, `voiceTarget` | `"last"` | `"last"` or a thread id |
+| `textTarget`, `voiceTarget` | `"last"` | See [Targets](#targets) |
+| `messageAgent` | `~/.local/bin/message-agent` | Executable for Desktop delivery |
 | `speechEngine` | `"deepgram"` | `deepgram`, `apple` or `command`. The engine picker writes this. |
 | `deepgramModel` | `"nova-3"` | Any Deepgram pre-recorded model |
 | `deepgramKeyFile` | `~/Library/Application Support/T3 Quick Send/deepgram-api-key` | Where to read the key |
@@ -144,6 +152,23 @@ Other apps can drive these actions by posting the distributed notification `<bun
 Every recording folder has `events.jsonl`: a timestamped trail of each step (hotkeys, mic check, captures and clips, transcription with engine, latency and errors, target, uploads, focus changes), stamped with the build. It never holds transcripts or keys. **Copy debug info** in a dictation's ⋯ menu copies the folder path, `meta.json` and the trail, ready to paste to an agent. The app log rotates at 5 MB, and a crash report from the previous run is summarised into it, and into the recording the crash cut off.
 
 Run `tests/run.sh` for the storage, speech, dictionary and capture tests.
+
+## Testing
+
+Run `tests/run.sh` for the local scenario suite. For a Desktop smoke test, use two disposable local coding chats:
+
+1. Set both hotkey targets to `codex:last-viewed` or `claude:last-viewed` and restart Quick Send.
+2. View chat A, switch to another app and open the text box. Check the displayed destination, send a labeled test message and verify it appears in chat A.
+3. View chat B without posting there. Repeat and verify the message appears in chat B. Repeat with dictation to check the voice hotkey.
+4. For Codex, leave the coding thread for a regular chat and try again. Check Dictations for the saved draft and routing error.
+
+On the current macOS setup, a Quick Send test message was found in the intended Claude Desktop transcript. Codex exact-address dry run and local route fixtures passed. Live Codex delivery and the two-chat switching test are still open.
+
+## Roadmap
+
+- [x] Add fixed and last-viewed destinations for local Codex Desktop and Claude Code Desktop sessions.
+- [ ] Verify delivery in both Desktop apps, including busy and unloaded sessions.
+- [ ] Add Desktop attachment delivery where the recipient supports it.
 
 ## License
 

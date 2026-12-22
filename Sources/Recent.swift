@@ -98,6 +98,32 @@ final class RecentModel: ObservableObject {
 
   func reload() {
     recordings = Array(Store.all().prefix(25))
+    let pending = recordings.filter { $0.meta.desktopDeliveryPending }
+    if !pending.isEmpty {
+      deliveryQueue.async { [weak self] in
+        let activity = Desktop.activity(for: Set(pending.compactMap { $0.meta.desktopMessageID }))
+        var changed = false
+        for saved in pending {
+          guard var recording = Store.load(saved.folder), recording.meta.desktopDeliveryPending,
+            let id = recording.meta.desktopMessageID, let row = activity[id],
+            row.target == recording.meta.target, let outcome = row.outcome else { continue }
+          recording.meta.desktopReceipt = outcome
+          if outcome == "failed" {
+            recording.meta.status = .failed
+            recording.meta.sentAt = nil
+            recording.meta.failedStep = .send
+            recording.meta.error = row.error ?? "Message Agent could not deliver this message."
+            recording.meta.dispatchKey = UUID().uuidString
+          }
+          if (try? recording.save()) != nil { changed = true }
+        }
+        if changed {
+          DispatchQueue.main.async { [weak self] in
+            self?.recordings = Array(Store.all().prefix(25))
+          }
+        }
+      }
+    }
     threads = (try? T3.recentThreads()) ?? []
     microphones = Microphones.all()
     selectedMicrophone = Microphones.selectedUID
@@ -136,6 +162,12 @@ extension Recording {
       let text = meta.recovered ? "Recovered after an interruption. Not sent yet." : "Not sent yet."
       return (text, Color(red: 0.9, green: 0.62, blue: 0.2))
     case .cancelled: return ("Cancelled. Saved here in case you want it.", Color(white: 0.55))
+    case .sent where meta.desktopReceipt == "queued":
+      return ("Queued for delivery.", .secondary)
+    case .sent where meta.desktopReceipt == "tracker":
+      return ("Handed to Desktop delivery queue.", .secondary)
+    case .sent where meta.desktopReceipt == "accepted":
+      return ("Accepted for delivery.", .secondary)
     case .sent where meta.fallback == true:
       return ("Sent, transcribed by the Apple fallback. Retry re-runs the selected engine.",
         Color(red: 0.9, green: 0.62, blue: 0.2))
@@ -254,8 +286,10 @@ struct Card: View {
           draft = recording.meta.transcript ?? ""
           editing = true
         }
+        .disabled(recording.meta.desktopDeliveryPending)
         if recording.hasAudio {
           icon("arrow.clockwise", "Transcribe again; nothing is sent") { retranscribe() }
+            .disabled(recording.meta.desktopDeliveryPending)
           icon(model.playing == recording.audio ? "stop.fill" : "play.fill", "Play audio") {
             model.togglePlay(recording)
           }
@@ -263,8 +297,8 @@ struct Card: View {
         Spacer()
         Menu {
           if recording.retryStep != nil { Button(retryLabel) { retry(recording) } }
-          if recording.meta.status == .sent { Button("Send again") { resend() } }
-          if recording.hasAudio {
+          if recording.meta.status == .sent && !recording.meta.desktopDeliveryPending { Button("Send again") { resend() } }
+          if recording.hasAudio && !recording.meta.desktopDeliveryPending {
             Menu("Retry with") {
               ForEach(Speech.engines, id: \.self) { engine in
                 Button(engine.capitalized) { retranscribe(engine: engine) }
@@ -326,16 +360,20 @@ struct Card: View {
 
   /// Saves an edited transcript; anything not yet sent is then ready to Send.
   private func saveEdit() {
-    var edited = recording
-    edited.meta.transcript = draft.trimmed
-    if edited.meta.status != .sent {
-      edited.meta.status = .transcribed
-      edited.meta.failedStep = nil
-      edited.meta.error = nil
-    }
-    try? edited.save()
+    let folder = recording.folder
+    let transcript = draft.trimmed
     editing = false
-    model.reload()
+    deliveryQueue.async {
+      guard var edited = Store.load(folder), !edited.meta.desktopDeliveryPending else { return }
+      edited.meta.transcript = transcript
+      if edited.meta.status != .sent {
+        edited.meta.status = .transcribed
+        edited.meta.failedStep = nil
+        edited.meta.error = nil
+      }
+      try? edited.save()
+      DispatchQueue.main.async { model.reload() }
+    }
   }
 
   private func reveal() {
@@ -376,7 +414,7 @@ struct Footer: View {
           try? FileManager.default.createDirectory(at: Store.root, withIntermediateDirectories: true)
           NSWorkspace.shared.open(Store.root)
         }
-        Button("Quit T3 Quick Send") { NSApp.terminate(nil) }
+        Button("Quit Quick Send") { NSApp.terminate(nil) }
       } label: {
         Image(systemName: "ellipsis")
       }
@@ -491,31 +529,17 @@ final class History {
   /// Transcribes the saved audio again, with `engine` or the selected one. Never sends.
   static func retranscribe(_ recording: Recording, engine: String? = nil) {
     Events.add(recording.folder, "retranscribe", ["engine": engine ?? "selected"])
-    var recording = recording
-    recording.meta.recovered = false
-    recording.meta.transcript = nil
-    try? recording.save()
     Toast.show("Transcribing…")
     transcribeOnly(recording, engine: engine)
   }
 
   /// Sends the transcript and images, optionally to another thread.
-  static func send(_ recording: Recording, to threadId: String?) {
-    Events.add(recording.folder, "send.requested", [
-      "status": recording.meta.status.rawValue, "thread": threadId ?? "saved or configured",
+  static func send(_ original: Recording, to threadId: String?) {
+    Events.add(original.folder, "send.requested", [
+      "status": original.meta.status.rawValue, "thread": threadId ?? "saved or configured",
     ])
-    var recording = recording
-    recording.meta.recovered = false
-    if recording.meta.status == .sent || recording.meta.status == .cancelled {
-      recording.meta.status = recording.meta.transcript == nil ? .recorded : .transcribed
-    }
-    if let threadId {
-      recording.meta.target = threadId
-      recording.meta.targetTitle = nil
-    }
-    try? recording.save()
     Toast.show("Sending…")
-    deliver(recording)
+    deliver(original, fromHistory: true, retarget: threadId)
   }
 }
 

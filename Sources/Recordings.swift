@@ -23,6 +23,12 @@ struct Meta: Codable, Equatable {
   var transcript: String?
   var target: String?
   var targetTitle: String?
+  var targetError: String?
+  var desktopReceipt: String?
+  var desktopMessageID: String?
+
+  var desktopDeliveryPending: Bool { desktopReceipt == "queued" || desktopReceipt == "accepted" }
+  var dispatchKey: String?
   var images: [String] = []
   /// Seconds of audio, set when recording stops or is recovered.
   var duration: Double?
@@ -55,7 +61,7 @@ struct Recording {
   var retryStep: Meta.Step? {
     switch meta.status {
     case .recording: return nil
-    case .sent: return meta.fallback == true && hasAudio ? .transcribe : nil
+    case .sent: return !meta.desktopDeliveryPending && meta.fallback == true && hasAudio ? .transcribe : nil
     case .transcribed: return .send
     case .recorded, .cancelled: return meta.transcript == nil && hasAudio ? .transcribe : .send
     case .failed: return meta.failedStep ?? .send

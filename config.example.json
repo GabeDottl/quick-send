@@ -1,6 +1,7 @@
 {
   "textTarget": "last",
   "voiceTarget": "last",
+  "messageAgent": "~/.local/bin/message-agent",
   "speechEngine": "deepgram",
   "deepgramModel": "nova-3",
   "deepgramKeyFile": "~/Library/Application Support/T3 Quick Send/deepgram-api-key",
