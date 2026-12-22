@@ -114,6 +114,23 @@ final class Screenshot {
   static let timeout: TimeInterval = 30
   private var escape: EventHotKeyRef?
 
+  /// The whole display under the pointer, at once: no selection, so it works when a game holds
+  /// the mouse.
+  func captureScreen(into folder: URL, completion: @escaping (URL?) -> Void) {
+    guard !isCapturing else { return }
+    let display = Self.displayIndex(of: activeScreen())
+    Events.add(folder, "screenshot.start", [
+      "mode": "whole display (keyboard)", "display": display,
+      "screenRecordingAllowed": CGPreflightScreenCaptureAccess(),
+      "frontmost": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none",
+    ])
+    picker = launch(["-x", "-D", "\(display)"], file: Self.nextFile(in: folder)) { [weak self] file in
+      self?.picker = nil
+      Events.add(folder, "screenshot.end", ["file": file?.lastPathComponent ?? "none", "bytes": file.map(Events.bytes) ?? 0])
+      completion(file)
+    }
+  }
+
   /// Closes the picker or overlay and stops a clip, saving what it recorded.
   func stop() {
     picker?.interrupt()

@@ -328,6 +328,17 @@ check(clipped2 != nil && !clipper.isRecordingClip && clipWidth == 1280,
   "48. stopping saves the clip, shrunk to 1280 wide (\(Int(clipWidth)))")
 try? fm.removeItem(at: clipFolder)
 
+print("Scenario: Control+1 takes the whole screen without the mouse")
+let keyShots = shotFile!.deletingLastPathComponent().appendingPathComponent("key-shots")
+try fm.createDirectory(at: keyShots, withIntermediateDirectories: true)
+let keyShot: URL? = await withCheckedContinuation { done in
+  Screenshot().captureScreen(into: keyShots) { done.resume(returning: $0) }
+}
+let keyImage = keyShot.flatMap { NSImage(contentsOf: $0) }?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+check(keyShot?.lastPathComponent == "shot-1.png" && (keyImage?.width ?? 0) >= 1000 && !Screenshot.looksBlank(keyImage!),
+  "52. a keyboard screenshot is the whole display, no selection needed (\(keyImage?.width ?? 0) px wide)")
+try? fm.removeItem(at: keyShots)
+
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

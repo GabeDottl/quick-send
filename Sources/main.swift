@@ -189,6 +189,17 @@ struct Thumbnails: View {
 }
 
 /// The round camera and video buttons beside the pill.
+/// A side button with its key under it, readable without hovering: over a game the mouse may
+/// not reach the pill at all.
+func keyHint(_ index: Int, _ button: some View) -> some View {
+  VStack(spacing: 3) {
+    button
+    Text(Voice.pillKeyHints[index]).font(.system(size: 10, weight: .semibold, design: .rounded))
+      .foregroundColor(.white).padding(.horizontal, 5).padding(.vertical, 1)
+      .background(Capsule().fill(Color(white: 0.11)))
+  }
+}
+
 func sideButton(
   _ symbol: String, help: String, active: Bool = false, action: @escaping () -> Void
 ) -> some View {
@@ -544,9 +555,9 @@ struct PillView: View {
         .frame(height: 44)
         .background(Capsule().fill(Color(white: 0.11)))
         .overlay(Capsule().stroke(Color(white: 0.28), lineWidth: 1))
-        sideButton("camera.fill", help: "Add a screenshot", action: screenshot)
-        switch model.clip {
-        case .none: sideButton("video.fill", help: "Record the screen", action: clip)
+        keyHint(0, sideButton("camera.fill", help: "Add a screenshot (Control+1: the whole screen)", action: screenshot))
+        keyHint(1, Group { switch model.clip {
+        case .none: sideButton("video.fill", help: "Record the screen (Control+2)", action: clip)
         case .recording:
           sideButton("stop.fill", help: "Stop the screen recording", active: true, action: clip)
         case .saving:
@@ -555,11 +566,11 @@ struct PillView: View {
             .background(Circle().fill(Color(white: 0.11)))
             .overlay(Circle().stroke(Color(white: 0.28), lineWidth: 1))
             .help("Saving the screen recording")
-        }
-        sideButton(
+        } })
+        keyHint(2, sideButton(
           model.sound ? "stop.fill" : "mic.fill",
-          help: model.sound ? "End the audio clip" : "Mark an audio clip to attach",
-          active: model.sound, action: sound)
+          help: model.sound ? "End the audio clip (Control+3)" : "Mark an audio clip to attach (Control+3)",
+          active: model.sound, action: sound))
       }
     }
     .padding(6)
@@ -719,6 +730,7 @@ final class Voice {
     self.recording = recording
     self.writer = writer
     registerEscape()
+    registerPillKeys()
     model.reset()
     showPill()
     NSSound(named: "Tink")?.play()
@@ -766,6 +778,43 @@ final class Voice {
     Toast.show(message, isError: true)
   }
 
+  /// Every pill button has a key while recording, for when the mouse cannot reach the pill (a
+  /// full-screen game holding the cursor). Registered only while recording, so they never take
+  /// these keys from other apps otherwise.
+  private var pillKeys: [EventHotKeyRef?] = [nil, nil, nil]
+  static let pillKeyHints = ["⌃1", "⌃2", "⌃3"]
+
+  private func registerPillKeys() {
+    let actions: [(UInt32, Int, String, () -> Void)] = [
+      (5, kVK_ANSI_1, "screenshot", { [unowned self] in screenshotByKey() }),
+      (6, kVK_ANSI_2, "clip", { [unowned self] in capture(clip: true) }),
+      (7, kVK_ANSI_3, "sound", { [unowned self] in toggleSound() }),
+    ]
+    for (index, (id, key, name, action)) in actions.enumerated() {
+      pillKeys[index] = registerHotKey(id, key: key, modifiers: controlKey) { [unowned self] in
+        Events.add(recording?.folder, "hotkey.\(name)")
+        action()
+      }
+    }
+  }
+
+  private func unregisterPillKeys() {
+    for (index, id) in [UInt32(5), 6, 7].enumerated() { unregisterHotKey(id, &pillKeys[index]) }
+  }
+
+  /// Control+1: the whole display, no selection, and the pill stays up.
+  private func screenshotByKey() {
+    guard let folder = recording?.folder else { return }
+    screenshot.captureScreen(into: folder) { [self] file in
+      guard isRecording, recording?.folder == folder, let file else { return }
+      model.shots.append(file)
+      recording?.meta.images = model.shots.map(\.lastPathComponent)
+      try? recording?.save()
+      if finishAfterCapture { return finish() }
+      resizePill()
+    }
+  }
+
   private func registerEscape() {
     escapeHotKey = registerHotKey(3, key: kVK_Escape, modifiers: 0) { [unowned self] in cancel(via: "Escape") }
   }
@@ -795,6 +844,7 @@ final class Voice {
       "seconds": duration ?? 0, "wavBytes": recording.map { Events.bytes($0.audio) } ?? 0,
     ]) { $1 })
     unregisterHotKey(3, &escapeHotKey)
+    unregisterPillKeys()
     pill.orderOut(nil)
     defer { recording = nil }
     guard var recording else { return nil }
