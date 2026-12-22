@@ -339,6 +339,27 @@ check(keyShot?.lastPathComponent == "shot-1.png" && (keyImage?.width ?? 0) >= 10
   "52. a keyboard screenshot is the whole display, no selection needed (\(keyImage?.width ?? 0) px wide)")
 try? fm.removeItem(at: keyShots)
 
+print("Scenario: a screenshot over T3's 10 MiB image limit still sends")
+let bigFolder = Store.root.appendingPathComponent("big-shot")
+try fm.createDirectory(at: bigFolder, withIntermediateDirectories: true)
+let noisy = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3456, pixelsHigh: 2234,
+  bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+var rng = SystemRandomNumberGenerator()
+for i in 0..<(noisy.bytesPerRow * 2234) { noisy.bitmapData![i] = UInt8.random(in: 0...255, using: &rng) }
+let bigPNG = bigFolder.appendingPathComponent("shot-1.png")
+try noisy.representation(using: .png, properties: [:])!.write(to: bigPNG)
+let bigSize = (try fm.attributesOfItem(atPath: bigPNG.path)[.size] as! Int)
+let fitted = Screenshot.fitForUpload(bigPNG)
+let fittedSize = (try? fm.attributesOfItem(atPath: fitted.file.path)[.size] as? Int) ?? 0
+check(bigSize > Screenshot.imageLimit && fitted.mimeType == "image/jpeg"
+  && fitted.file.lastPathComponent == "shot-1.jpg" && fittedSize <= Screenshot.imageLimit
+  && fm.fileExists(atPath: bigPNG.path),
+  "53. a \(bigSize / 1_000_000) MB PNG goes as a \(fittedSize / 1_000_000) MB JPEG under the limit; the PNG stays")
+let small = Screenshot.fitForUpload(keyShot ?? bigPNG, limit: Int.max)
+check(small.mimeType == "image/png", "54. a screenshot under the limit goes as the PNG, untouched")
+try? fm.removeItem(at: bigFolder)
+
 try? FileManager.default.removeItem(at: Store.root)
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

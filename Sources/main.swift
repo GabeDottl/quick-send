@@ -71,7 +71,9 @@ func deliver(_ recording: Recording, engine: String? = nil) {
           Screenshot.isClip(file)
             ? [T3.Image(file: file, mimeType: "video/quicktime")]
               + Screenshot.frames(of: file).map { T3.Image(file: $0, mimeType: "image/jpeg") }
-            : [T3.Image(file: file, mimeType: Screenshot.isSound(file) ? "audio/wav" : "image/png")]
+            : Screenshot.isSound(file)
+              ? [T3.Image(file: file, mimeType: "audio/wav")]
+              : [Screenshot.fitForUpload(file)].map { T3.Image(file: $0.file, mimeType: $0.mimeType) }
         }
       try T3.send(messageText(recording), images: images, to: threadId, events: recording.folder)
       recording.meta.status = .sent

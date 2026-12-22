@@ -296,6 +296,44 @@ final class Screenshot {
     }
   }
 
+  /// T3 refuses images over 10 MiB. A game screenshot as PNG can pass 15 MB, so an oversized
+  /// one goes as a JPEG beside it (shot-1.jpg), scaled down until it fits. The PNG stays.
+  static let imageLimit = 10 * 1024 * 1024
+
+  static func fitForUpload(_ file: URL, limit: Int = imageLimit) -> (file: URL, mimeType: String) {
+    let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    guard size > limit, let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else { return (file, "image/png") }
+    let jpg = file.deletingPathExtension().appendingPathExtension("jpg")
+    var width = image.width
+    while width >= 640 {
+      let scaled = width == image.width ? image : resized(image, width: width)
+      if let scaled, let data = NSBitmapImageRep(cgImage: scaled).representation(
+        using: .jpeg, properties: [.compressionFactor: 0.85]),
+        data.count <= limit, (try? data.write(to: jpg)) != nil
+      {
+        Events.add(file.deletingLastPathComponent(), "image.fit", [
+          "file": file.lastPathComponent, "bytesBefore": size, "bytesAfter": data.count, "width": width,
+        ])
+        return (jpg, "image/jpeg")
+      }
+      width = width * 3 / 4
+    }
+    return (file, "image/png")
+  }
+
+  private static func resized(_ image: CGImage, width: Int) -> CGImage? {
+    let height = image.height * width / image.width
+    guard let context = CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { return nil }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()
+  }
+
   /// The first frame of a clip, or the image itself, for thumbnails.
   static func preview(_ file: URL) -> NSImage? {
     guard isClip(file) else { return NSImage(contentsOf: file) }
