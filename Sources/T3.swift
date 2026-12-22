@@ -49,7 +49,10 @@ enum T3 {
   }
 
   /// Uploads the images and clips, then sends one message carrying the text and all of them.
-  static func send(_ text: String, images: [Image] = [], to threadId: String) throws {
+  /// `events` is the recording folder whose trail gets each upload and the dispatch.
+  static func send(_ text: String, images: [Image] = [], to threadId: String, events: URL? = nil)
+    throws
+  {
     try withAuthRetry {
       var attachments: [[String: Any]] = []
       for image in images {
@@ -57,18 +60,24 @@ enum T3 {
         let name = image.file.lastPathComponent
         // Video clips go as files: the agent gets a path, as with any other file.
         let type = image.mimeType.hasPrefix("image/") ? "image" : "file"
+        let started = Date()
         let upload = try rpc(
           "attachments.createUploadUrl",
           ["type": type, "name": name, "mimeType": image.mimeType, "sizeBytes": data.count])
         guard let id = upload["attachmentId"] as? String, let path = upload["relativeUrl"] as? String
         else { throw Failure("upload URL missing from T3's reply") }
         try post(data, to: URL(string: origin + path)!, mimeType: image.mimeType)
+        Events.add(events, "upload", [
+          "file": name, "type": type, "mimeType": image.mimeType, "bytes": data.count,
+          "ms": Events.ms(since: started),
+        ])
         attachments.append([
           "type": type, "id": id, "name": name, "mimeType": image.mimeType,
           "sizeBytes": data.count,
         ])
       }
       let id = UUID().uuidString.lowercased()
+      let started = Date()
       _ = try rpc(
         "orchestration.dispatchCommand",
         [
@@ -76,7 +85,10 @@ enum T3 {
           "text": text, "attachments": attachments, "createdBy": "user", "creationSource": "web",
           "dispatchMode": ["type": "queue_after_active"],
         ])
-      log("sent to \(threadId): \(text.count) chars, \(images.count) images")
+      Events.add(events, "dispatch", [
+        "thread": threadId, "chars": text.count, "attachments": attachments.count,
+        "ms": Events.ms(since: started),
+      ])
     }
   }
 
@@ -156,6 +168,7 @@ enum T3 {
 
   private static func withAuthRetry(_ body: () throws -> Void) throws {
     do { try body() } catch is Unauthorized {
+      log("T3 answered 401; issuing a new token and trying once more")
       _ = try token(fresh: true)
       try body()
     }

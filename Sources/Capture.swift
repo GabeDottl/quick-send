@@ -22,9 +22,18 @@ final class Screenshot {
   func startClip(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard clip == nil else { return }
     let file = Self.nextFile(in: folder, prefix: "clip", ext: "mov")
-    clip = launch(["-v", "-x", "-D", "\(Self.displayIndex(of: activeScreen()))"], file: file) {
-      [weak self] file in
-      guard let file else {
+    let display = Self.displayIndex(of: activeScreen())
+    let started = Date()
+    Events.add(folder, "clip.start", [
+      "file": file.lastPathComponent, "display": display,
+      "screenRecordingAllowed": CGPreflightScreenCaptureAccess(),
+    ])
+    clip = launch(["-v", "-x", "-D", "\(display)"], file: file) { [weak self] saved in
+      Events.add(folder, "clip.saved", [
+        "file": file.lastPathComponent, "saved": saved != nil, "bytes": Events.bytes(file),
+        "seconds": Date().timeIntervalSince(started),
+      ])
+      guard let file = saved else {
         self?.clip = nil
         return completion(nil)
       }
@@ -40,20 +49,36 @@ final class Screenshot {
   }
 
   /// Interrupting saves the clip; its completion then runs with the file.
-  func stopClip() { if clip?.isRunning == true { clip?.interrupt() } }
+  func stopClip() {
+    guard let clip, clip.isRunning else { return }
+    log("stopping the screen recording (pid \(clip.processIdentifier))")
+    clip.interrupt()
+  }
 
   func capture(into folder: URL, completion: @escaping (URL?) -> Void) {
     guard !isCapturing else { return }
+    let allowed = CGPreflightScreenCaptureAccess()
+    Events.add(folder, "screenshot.start", [
+      "mode": Config.current.screenshotMode, "display": Self.displayIndex(of: activeScreen()),
+      "screenRecordingAllowed": allowed,
+      "frontmost": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none",
+    ])
+    let completion = { (file: URL?) in
+      Events.add(folder, "screenshot.end", [
+        "file": file?.lastPathComponent ?? "none (cancelled)", "bytes": file.map(Events.bytes) ?? 0,
+      ])
+      completion(file)
+    }
     guard Config.current.screenshotMode == "freeze" else { return crosshair(into: folder, completion) }
     // Every way the freeze can fail falls back to macOS's own crosshair, never a stuck overlay.
-    guard CGPreflightScreenCaptureAccess() else {
-      log("freeze needs Screen Recording permission; using the crosshair")
+    guard allowed else {
+      Events.add(folder, "screenshot.fallback", ["reason": "no Screen Recording permission"])
       CGRequestScreenCaptureAccess()
       return crosshair(into: folder, completion)
     }
     let screen = activeScreen()
     guard let frozen = Self.snapshot(of: screen), !Self.looksBlank(frozen) else {
-      log("the screen snapshot was blank; using the crosshair")
+      Events.add(folder, "screenshot.fallback", ["reason": "snapshot blank or missing"])
       return crosshair(into: folder, completion)
     }
     // A non-activating panel takes the keyboard without activating this app, so macOS never
@@ -81,7 +106,7 @@ final class Screenshot {
     escape = registerHotKey(4, key: kVK_Escape, modifiers: 0) { [weak self] in self?.stop() }
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self, weak window] in
       guard let self, let window, self.overlay === window else { return }
-      log("screenshot overlay timed out")
+      Events.add(folder, "screenshot.timeout", ["seconds": Self.timeout])
       self.stop()
     }
   }
@@ -142,15 +167,24 @@ final class Screenshot {
   /// Re-encodes a clip in place at 1280 wide, aspect kept: a full Retina recording runs about 84 MB a
   /// minute; this is about a third of that. On failure the original stays.
   @MainActor static func shrink(_ file: URL) async {
+    let folder = file.deletingLastPathComponent()
     let small = file.deletingPathExtension().appendingPathExtension("small.mov")
+    let before = Events.bytes(file)
+    let started = Date()
+    Events.add(folder, "shrink.start", ["file": file.lastPathComponent, "bytes": before])
     guard let export = AVAssetExportSession(
       asset: AVURLAsset(url: file), presetName: AVAssetExportPreset1280x720)
-    else { return }
+    else {
+      return Events.add(folder, "shrink.failed", ["error": "no export session for this file"])
+    }
     do {
       try await export.export(to: small, as: .mov)
       _ = try FileManager.default.replaceItemAt(file, withItemAt: small)
+      Events.add(folder, "shrink.end", [
+        "bytesBefore": before, "bytesAfter": Events.bytes(file), "ms": Events.ms(since: started),
+      ])
     } catch {
-      log("could not shrink \(file.lastPathComponent): \(error.localizedDescription)")
+      Events.add(folder, "shrink.failed", ["error": "\(error)", "ms": Events.ms(since: started)])
       try? FileManager.default.removeItem(at: small)
     }
   }
@@ -168,6 +202,7 @@ final class Screenshot {
     guard duration.isFinite, duration > 0 else { return [] }
     let step = max(5, duration / 8)
     let base = clip.deletingPathExtension().lastPathComponent
+    defer { Events.add(clip.deletingLastPathComponent(), "frames", ["clip": clip.lastPathComponent, "seconds": duration]) }
     return stride(from: 0, to: duration, by: step).compactMap { second in
       guard let image = try? generator.copyCGImage(
         at: CMTime(seconds: second, preferredTimescale: 600), actualTime: nil)

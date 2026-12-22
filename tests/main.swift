@@ -165,12 +165,49 @@ fm.createFile(atPath: logFile.path, contents: nil)
 let savedErr = dup(2)
 dup2(open(logFile.path, O_WRONLY), 2)
 Config.current.speechEngine = "deepgram"
-result = try Speech.transcribe(audio)  // Deepgram rejects the fake key, so this falls back
+let keyed = try Store.create(status: .recorded, kind: .voice)
+result = try Speech.transcribe(audio, events: keyed.folder)  // Deepgram rejects the fake key, so this falls back
 fflush(stderr)
 dup2(savedErr, 2)
 let logged = try String(contentsOf: logFile, encoding: .utf8)
 check(result.fallback && logged.contains("falling back"), "28. a rejected key falls back and is logged")
 check(!logged.contains(secret), "29. the key does not appear in the log")
+let keyedTrail = (try? String(contentsOf: keyed.folder.appendingPathComponent("events.jsonl"), encoding: .utf8)) ?? ""
+check(!keyedTrail.isEmpty && !keyedTrail.contains(secret), "29a. nor in the recording's event trail")
+check(keyedTrail.contains("\"engine.failed\"") && keyedTrail.contains("Deepgram returned 401"),
+  "29b. the trail keeps the engine's full error, status code included")
+
+print("Scenario: every recording keeps a debug trail")
+Config.current.speechEngine = "command"
+Config.current.speechCommand = script("said.sh", #"echo '{"value":"the secret plan is pineapple"}'"#)
+var traced = try Store.create(status: .recorded, kind: .voice)
+try fm.copyItem(at: audio, to: traced.audio)
+try traced.transcribe()
+let trail = try String(contentsOf: traced.folder.appendingPathComponent("events.jsonl"), encoding: .utf8)
+let events = trail.split(separator: "\n").compactMap {
+  try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+}
+let names = events.compactMap { $0["event"] as? String }
+check(names == ["dictionary", "engine.start", "engine.end", "dictionary.applied"],
+  "29c. transcription leaves its steps in events.jsonl, in order (\(names))")
+check(events.allSatisfy { $0["build"] as? String == Events.build && $0["t"] is String },
+  "29d. every event carries the build and a timestamp")
+check((events.first { $0["event"] as? String == "engine.end" }?["ms"]) is Int,
+  "29e. engine calls record their latency")
+check(!trail.contains("pineapple") && traced.meta.transcript?.contains("pineapple") == true,
+  "29f. the transcript stays in meta.json, never in the trail")
+let debug = Events.debugInfo(traced)
+check(debug.contains("meta.json:") && debug.contains("pineapple") && debug.contains("\"engine.end\"")
+  && debug.contains(traced.folder.path), "29g. Copy debug info bundles the folder, meta and trail")
+let report = Store.root.appendingPathComponent("t3-quick-send-test.ips")
+try (#"{"app_name":"t3-quick-send"}"# + "\n" + #"""
+  {"exception":{"type":"EXC_BREAKPOINT","signal":"SIGTRAP"},"asi":{"libsystem_c.dylib":["Must only be used from the main thread"]},
+   "faultingThread":0,"usedImages":[{"name":"AppKit"},{"name":"t3-quick-send"}],
+   "threads":[{"frames":[{"imageIndex":0,"symbol":"-[NSWindow _doOrderWindow:]"},{"imageIndex":1,"symbol":"Voice.stop()"}]}]}
+  """#).write(to: report, atomically: true, encoding: .utf8)
+let crash = Log.summary(of: report)
+check(crash.contains("EXC_BREAKPOINT") && crash.contains("Must only be used from the main thread")
+  && crash.contains("t3-quick-send Voice.stop()"), "29h. a crash report is summarised with its message and frames")
 try? fm.removeItem(at: Config.file)
 
 print("Scenario: one vocabulary, synced from Monologue")

@@ -130,7 +130,10 @@ enum Store {
       recording.meta.status = .recorded
       recording.meta.recovered = true
       try? recording.save()
-      log("recovered interrupted recording \(recording.id)")
+      Events.add(recording.folder, "recovered", [
+        "reason": "the app stopped while recording (crash, kill or reinstall)",
+        "seconds": recording.meta.duration ?? 0,
+      ])
       return recording
     }
   }

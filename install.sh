@@ -13,6 +13,9 @@ fi
 label=$(plutil -extract bundleId raw "$config" 2>/dev/null || echo com.example.t3-quick-send)
 plist="$HOME/Library/LaunchAgents/$label.plist"
 
+# The build id on every log line and event: the commit, marked when the tree has changes.
+build=$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo unknown)
+git -C "$here" diff --quiet HEAD 2>/dev/null || build="$build+changes"
 mkdir -p "$app/Contents/MacOS"
 swiftc -O "$here"/Sources/*.swift -o "$app/Contents/MacOS/t3-quick-send"
 cat > "$app/Contents/Info.plist" <<EOF
@@ -23,6 +26,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>T3 Quick Send</string>
   <key>CFBundleExecutable</key><string>t3-quick-send</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>$build</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Records voice messages for T3 Code when you press Control+Space.</string>
 </dict></plist>

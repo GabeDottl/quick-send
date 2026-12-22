@@ -26,21 +26,54 @@ enum Speech {
 
   static var deepgramModel: String { Config.current.deepgramModel }
 
-  static func transcribe(_ file: URL, engine: String? = nil) throws -> Result {
+  /// `events` is the recording folder whose trail gets the engine calls; nil logs only.
+  static func transcribe(_ file: URL, engine: String? = nil, events: URL? = nil) throws -> Result {
     let chosen = engine ?? selected
     let vocabulary = Vocabulary.current()
-    func fixed(_ text: String) -> String { Vocabulary.apply(text, vocabulary) }
+    let keyterms = chosen == "deepgram" ? Vocabulary.keyterms(vocabulary) : []
+    Events.add(events, "dictionary", [
+      "entries": vocabulary.count, "replacements": vocabulary.filter { $0.replacement != nil }.count,
+      "keyterms": keyterms.count,
+    ])
+    func fixed(_ text: String) -> String {
+      let result = Vocabulary.apply(text, vocabulary)
+      Events.add(events, "dictionary.applied", ["changed": result != text, "chars": result.count])
+      return result
+    }
+    func timed(_ name: String, fallback: Bool = false, _ body: () throws -> String) throws -> String {
+      let started = Date()
+      Events.add(events, "engine.start", [
+        "engine": name, "model": name == "deepgram" ? deepgramModel : "", "fallback": fallback,
+        "audioBytes": Events.bytes(file),
+      ])
+      do {
+        let text = try body()
+        Events.add(events, "engine.end", [
+          "engine": name, "ms": Events.ms(since: started), "chars": text.count,
+          "status": name == "deepgram" ? 200 : 0,
+        ])
+        return text
+      } catch {
+        Events.add(events, "engine.failed", [
+          "engine": name, "ms": Events.ms(since: started), "error": "\(error.localizedDescription)",
+        ])
+        throw error
+      }
+    }
     guard chosen != "apple" else {
-      return Result(text: fixed(try apple(file)), engine: "apple", fallback: false)
+      return Result(text: fixed(try timed("apple") { try apple(file) }), engine: "apple", fallback: false)
     }
     do {
-      let text = try chosen == "command" ? command(file) : deepgram(file, keyterms: Vocabulary.keyterms(vocabulary))
+      let text = try timed(chosen) {
+        try chosen == "command" ? command(file) : deepgram(file, keyterms: keyterms)
+      }
       return Result(
         text: fixed(text), engine: chosen, model: chosen == "deepgram" ? deepgramModel : nil,
         fallback: false)
     } catch {
       log("\(chosen) failed, falling back to Apple Speech: \(error.localizedDescription)")
-      return Result(text: fixed(try apple(file)), engine: "apple", fallback: true)
+      let text = try timed("apple", fallback: true) { try apple(file) }
+      return Result(text: fixed(text), engine: "apple", fallback: true)
     }
   }
 
@@ -114,8 +147,11 @@ enum Speech {
 extension Recording {
   /// Transcribes the saved audio and saves the result for review. Never sends anything.
   mutating func transcribe(engine: String? = nil) throws {
-    let result = try Speech.transcribe(audio, engine: engine)
-    if result.text.isEmpty, meta.images.isEmpty { throw Failure("heard no speech") }
+    let result = try Speech.transcribe(audio, engine: engine, events: folder)
+    if result.text.isEmpty, meta.images.isEmpty {
+      Events.add(folder, "transcribe.empty", ["audioSeconds": meta.duration ?? 0])
+      throw Failure("heard no speech")
+    }
     meta.transcript = result.text
     meta.engine = result.engine
     meta.model = result.model

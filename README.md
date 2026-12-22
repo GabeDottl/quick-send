@@ -138,6 +138,8 @@ Other apps can drive these actions by posting the distributed notification `<bun
 | Freeze mode shows the crosshair instead | Screen Recording is off for Quick Send, or the snapshot came back blank (see the log). Run `open -n -g ~/Applications/"T3 Quick Send.app" --args diagnose /tmp/qs.txt` and read `/tmp/qs.txt`. |
 | A 401 from T3 | Quick Send re-issues its token once. If that fails, check that `t3` runs in a terminal. |
 
+Every recording folder has `events.jsonl`: a timestamped trail of each step (hotkeys, mic check, captures and clips, transcription with engine, latency and errors, target, uploads, focus changes), stamped with the build. It never holds transcripts or keys. **Copy debug info** in a dictation's ⋯ menu copies the folder path, `meta.json` and the trail, ready to paste to an agent. The app log rotates at 5 MB, and a crash report from the previous run is summarised into it, and into the recording the crash cut off.
+
 Run `tests/run.sh` for the storage, speech, dictionary and capture tests.
 
 ## License

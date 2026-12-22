@@ -26,6 +26,10 @@ let deliveryQueue = DispatchQueue(label: "quick-send.delivery")
 /// Every step is written to meta.json first, so a failure leaves a retryable record.
 /// `engine` overrides the selected speech engine for this one delivery.
 func deliver(_ recording: Recording, engine: String? = nil) {
+  Events.add(recording.folder, "deliver.queued", [
+    "status": recording.meta.status.rawValue, "engine": engine ?? "selected",
+    "hasTranscript": recording.meta.transcript != nil, "attachments": recording.meta.images,
+  ])
   deliveryQueue.async {
     var recording = recording
     func fail(_ step: Meta.Step, _ error: Error) {
@@ -33,7 +37,7 @@ func deliver(_ recording: Recording, engine: String? = nil) {
       recording.meta.failedStep = step
       recording.meta.error = error.localizedDescription
       try? recording.save()
-      log("\(recording.id) failed at \(step): \(error.localizedDescription)")
+      Events.add(recording.folder, "failed", ["step": "\(step)", "error": "\(error)"])
       DispatchQueue.main.async {
         NSSound(named: "Basso")?.play()
         let to = recording.meta.targetTitle.map { " to \($0)" } ?? ""
@@ -49,10 +53,18 @@ func deliver(_ recording: Recording, engine: String? = nil) {
     }
     do {
       let kind = Kind(rawValue: recording.meta.kind) ?? .voice
+      let how =
+        recording.meta.target != nil
+        ? "saved with the recording"
+        : (kind == .text ? Config.current.textTarget : Config.current.voiceTarget) == "last"
+          ? "last viewed thread in T3" : "fixed thread in config"
       let threadId = try recording.meta.target ?? target(for: kind)
       recording.meta.target = threadId
       recording.meta.targetTitle = T3.title(of: threadId)
       try? recording.save()
+      Events.add(recording.folder, "target", [
+        "thread": threadId, "title": recording.meta.targetTitle ?? "unknown", "how": how,
+      ])
       // A clip goes with still frames the model can see; the video is there to dig into.
       let images = recording.imageFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
         .flatMap { file in
@@ -61,12 +73,13 @@ func deliver(_ recording: Recording, engine: String? = nil) {
               + Screenshot.frames(of: file).map { T3.Image(file: $0, mimeType: "image/jpeg") }
             : [T3.Image(file: file, mimeType: "image/png")]
         }
-      try T3.send(messageText(recording), images: images, to: threadId)
+      try T3.send(messageText(recording), images: images, to: threadId, events: recording.folder)
       recording.meta.status = .sent
       recording.meta.sentAt = Date()
       recording.meta.failedStep = nil
       recording.meta.error = nil
       try? recording.save()
+      Events.add(recording.folder, "sent", ["thread": threadId, "attachments": images.count])
       DispatchQueue.main.async {
         let counts = attachmentCounts(recording.imageFiles)
         let extra = counts.isEmpty ? "" : " with \(counts.joined(separator: " and "))"
@@ -94,7 +107,7 @@ func transcribeOnly(_ recording: Recording, engine: String? = nil) {
       recording.meta.failedStep = .transcribe
       recording.meta.error = error.localizedDescription
       try? recording.save()
-      log("\(recording.id) failed at transcribe: \(error.localizedDescription)")
+      Events.add(recording.folder, "failed", ["step": "transcribe", "error": "\(error)"])
       DispatchQueue.main.async {
         Toast.show("Transcription failed: \(error.localizedDescription)", isError: true)
         history.refresh()
@@ -339,7 +352,10 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     field.currentEditor()?.moveToEndOfDocument(nil)
   }
 
-  func toggle() { panel.isVisible ? hide() : show() }
+  func toggle() {
+    Events.add(draft?.folder, "hotkey.text", ["visible": panel.isVisible, "clip": screenshot.isRecordingClip])
+    panel.isVisible ? hide() : show()
+  }
 
   /// Hiding stops a screen recording, so none runs on unseen.
   func hide() {
@@ -443,6 +459,7 @@ final class TextBox: NSObject, NSTextFieldDelegate, NSWindowDelegate {
   private func send() {
     sendAfterClip = false
     let message = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    Events.add(draft?.folder, "text.send", ["chars": message.count, "attachments": draft?.meta.images ?? []])
     guard !message.isEmpty || !(draft?.meta.images.isEmpty ?? true) else { return }
     guard var recording = draft ?? (try? Store.create(status: .recording, kind: .text)) else {
       NSSound(named: "Basso")?.play()
@@ -552,6 +569,13 @@ final class MicHealth {
     lock.unlock()
   }
 
+  /// Buffers counted and the loudest sample so far, for the event trail.
+  func summary() -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    return ["buffers": buffers, "peak": Double(peak)]
+  }
+
   /// nil when audio is arriving; otherwise what is wrong, in words for the pill.
   func problem() -> String? {
     lock.lock()
@@ -596,7 +620,12 @@ final class Voice {
 
   var isRecording: Bool { recording != nil }
 
-  func toggle() { isRecording ? finish() : start() }
+  func toggle() {
+    Events.add(recording?.folder, "hotkey.voice", [
+      "recording": isRecording, "clip": "\(model.clip)", "capturing": screenshot.isCapturing,
+    ])
+    isRecording ? finish() : start()
+  }
 
   func start() {
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -623,7 +652,7 @@ final class Voice {
       Toast.show("Could not save a recording: \(error.localizedDescription)", isError: true)
       return
     }
-    Microphones.apply(to: engine)
+    let microphone = Microphones.apply(to: engine)
     let input = engine.inputNode
     let format = input.outputFormat(forBus: 0)
     let target = AVAudioFormat(
@@ -675,14 +704,19 @@ final class Voice {
     model.reset()
     showPill()
     NSSound(named: "Tink")?.play()
-    log("recording \(recording.id)")
+    Events.add(recording.folder, "recording.start", [
+      "microphone": microphone, "sampleRate": format.sampleRate, "channels": Int(format.channelCount),
+      "frontmost": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none",
+      "screenRecordingAllowed": CGPreflightScreenCaptureAccess(), "pillShown": pill.isVisible,
+    ])
+    watchFocus(recording.folder)
 
     // Fail loud within a second if the mic delivers nothing, so he does not talk into a void.
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
-      guard self.recording?.folder == recording.folder, let problem = health.problem() else {
-        return
-      }
-      log("health check failed: \(problem)")
+      guard self.recording?.folder == recording.folder else { return }
+      let problem = health.problem()
+      Events.add(recording.folder, "mic.check", health.summary().merging(["ok": problem == nil, "problem": problem ?? ""]) { $1 })
+      guard let problem else { return }
       model.error = problem
       NSSound(named: "Basso")?.play()
       resizePill()
@@ -709,13 +743,25 @@ final class Voice {
     recording.meta.failedStep = .transcribe
     recording.meta.error = message
     try? recording.save()
-    log(message)
+    Events.add(recording.folder, "failed", ["step": "record", "error": message])
     NSSound(named: "Basso")?.play()
     Toast.show(message, isError: true)
   }
 
   private func registerEscape() {
-    escapeHotKey = registerHotKey(3, key: kVK_Escape, modifiers: 0) { [unowned self] in cancel() }
+    escapeHotKey = registerHotKey(3, key: kVK_Escape, modifiers: 0) { [unowned self] in cancel(via: "Escape") }
+  }
+
+  /// Frontmost-app changes while recording: focus fights show up in the trail.
+  private var focusObserver: NSObjectProtocol?
+
+  private func watchFocus(_ folder: URL) {
+    focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+    ) { note in
+      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      Events.add(folder, "focus", ["frontmost": app?.bundleIdentifier ?? app?.localizedName ?? "?"])
+    }
   }
 
   /// Stops audio and closes the WAV; returns the recording with its screenshots listed.
@@ -725,6 +771,11 @@ final class Voice {
     engine.stop()
     let duration = writer?.close()
     writer = nil
+    if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
+    focusObserver = nil
+    Events.add(recording?.folder, "audio.summary", health.summary().merging([
+      "seconds": duration ?? 0, "wavBytes": recording.map { Events.bytes($0.audio) } ?? 0,
+    ]) { $1 })
     unregisterHotKey(3, &escapeHotKey)
     pill.orderOut(nil)
     defer { recording = nil }
@@ -735,19 +786,22 @@ final class Voice {
   }
 
   /// Cancelling keeps the files, marked cancelled, so a stray Escape can still be recovered.
-  func cancel() {
+  func cancel(via: String = "the X button") {
+    Events.add(recording?.folder, "cancel", ["via": via, "clip": "\(model.clip)"])
     guard var recording = stop() else { return }
     recording.meta.status = .cancelled
     // Remember the thread in view, so a later Recover sends where it would have gone.
     recording.meta.target = try? target(for: .voice)
     try? recording.save()
     NSSound(named: "Bottle")?.play()
-    log("cancelled \(recording.id)")
     history.refresh()
     Toast.show("Canceled, saved to Dictations", action: ("Recover", { history.showMenu() }))
   }
 
   func finish() {
+    Events.add(recording?.folder, "send.pressed", [
+      "clip": "\(model.clip)", "capturing": screenshot.isCapturing, "waiting": finishAfterCapture,
+    ])
     if screenshot.isCapturing || screenshot.isRecordingClip {
       // Interrupt only once: a second SIGINT could stop the clip before it is written.
       if !finishAfterCapture {
@@ -789,6 +843,7 @@ final class Voice {
     }
     if clip {
       // The pill stays up while the screen records; the button turns red and stops it.
+      Events.add(folder, "button.clip", ["clip": "\(model.clip)"])
       if screenshot.isRecordingClip { return stopClip() }
       model.clip = .recording
       screenshot.startClip(into: folder) { [self] file in
@@ -797,6 +852,7 @@ final class Voice {
       }
       return
     }
+    Events.add(folder, "button.screenshot", ["capturing": screenshot.isCapturing])
     guard !screenshot.isCapturing else { return }
     // Escape belongs to the screenshot picker while it is open.
     unregisterHotKey(3, &escapeHotKey)
@@ -811,6 +867,7 @@ final class Voice {
 
   /// Stopping shows at once; saving the smaller copy takes a few seconds more.
   private func stopClip() {
+    Events.add(recording?.folder, "clip.stop", ["clip": "\(model.clip)"])
     guard model.clip == .recording else { return }
     model.clip = .saving
     screenshot.stopClip()
@@ -876,12 +933,29 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "transcribe" {
   }
 }
 
+Log.start()
+// A crash report written since the last launch goes into the log and into the trail of any
+// recording the crash cut off.
+let launchMarker = Config.current.dataURL.appendingPathComponent("last-launch")
+let lastLaunch = (try? launchMarker.resourceValues(forKeys: [.contentModificationDateKey]))?
+  .contentModificationDate ?? .distantPast
+try? FileManager.default.createDirectory(at: Config.current.dataURL, withIntermediateDirectories: true)
+try? Data().write(to: launchMarker)
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 Store.purge()
 // Hourly too, since the app runs for weeks and clips should go after three days.
 Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in Store.purge() }
 let recovered = Store.recoverInterrupted()
+// macOS can take half a minute to write the report, after the app has already relaunched.
+func reportCrash() {
+  guard let crash = Log.crashSince(lastLaunch, skipping: Log.reported) else { return }
+  log("the previous run crashed:\n\(crash.summary)")
+  for recording in recovered { Events.add(recording.folder, "crashed", ["report": crash.summary]) }
+}
+reportCrash()
+DispatchQueue.main.asyncAfter(deadline: .now() + 90) { reportCrash() }
 let textBox = TextBox()
 let voice = Voice()
 let history = History()

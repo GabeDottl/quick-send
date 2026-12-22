@@ -44,14 +44,20 @@ enum Microphones {
   }
 
   /// Points the engine's input at the chosen device; the system default when none is chosen.
-  static func apply(to engine: AVAudioEngine) {
-    guard let unit = engine.inputNode.audioUnit else { return }
-    var id = all().first(where: { $0.uid == selectedUID })?.id ?? systemDefault()
-    guard id != kAudioObjectUnknown else { return }
+  /// Returns the device's name, for the event trail.
+  @discardableResult
+  static func apply(to engine: AVAudioEngine) -> String {
+    guard let unit = engine.inputNode.audioUnit else { return "no input unit" }
+    let devices = all()
+    let chosen = devices.first(where: { $0.uid == selectedUID })
+    var id = chosen?.id ?? systemDefault()
+    guard id != kAudioObjectUnknown else { return "none" }
     let status = AudioUnitSetProperty(
       unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id,
       UInt32(MemoryLayout<AudioDeviceID>.size))
     if status != noErr { log("could not select microphone \(id): OSStatus \(status)") }
+    let name = devices.first { $0.id == id }?.name ?? "device \(id)"
+    return chosen == nil ? "\(name) (system default)" : name
   }
 
   private static func systemDefault() -> AudioDeviceID {
@@ -271,6 +277,7 @@ struct Card: View {
             }
           }
           Button("Reveal in Finder") { reveal() }
+          Button("Copy debug info") { History.copyDebugInfo(recording) }
         } label: {
           Image(systemName: "ellipsis")
         }
@@ -464,13 +471,26 @@ final class History {
     statusItem.button?.image = image
   }
 
+  /// Meta plus the event trail, ready to paste to an agent.
+  static func copyDebugInfo(_ recording: Recording) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(Events.debugInfo(recording), forType: .string)
+    Events.add(recording.folder, "debug.copied")
+    Toast.show("Debug info copied")
+  }
+
   /// The card's main button. Retry only transcribes; the card then offers Send.
   static func act(_ recording: Recording) {
+    Events.add(recording.folder, "retry", [
+      "status": recording.meta.status.rawValue,
+      "step": recording.retryStep.map { "\($0)" } ?? "none",
+    ])
     recording.retryStep == .transcribe ? retranscribe(recording) : send(recording, to: nil)
   }
 
   /// Transcribes the saved audio again, with `engine` or the selected one. Never sends.
   static func retranscribe(_ recording: Recording, engine: String? = nil) {
+    Events.add(recording.folder, "retranscribe", ["engine": engine ?? "selected"])
     var recording = recording
     recording.meta.recovered = false
     recording.meta.transcript = nil
@@ -481,6 +501,9 @@ final class History {
 
   /// Sends the transcript and images, optionally to another thread.
   static func send(_ recording: Recording, to threadId: String?) {
+    Events.add(recording.folder, "send.requested", [
+      "status": recording.meta.status.rawValue, "thread": threadId ?? "saved or configured",
+    ])
     var recording = recording
     recording.meta.recovered = false
     if recording.meta.status == .sent || recording.meta.status == .cancelled {
@@ -497,7 +520,8 @@ final class History {
 }
 
 /// Other apps (a usage bar, say) can show these recordings and ask this app to act on them.
-///   <bundle id>.deliver  userInfo: folder (path); action "transcribe" or "send";
+///   <bundle id>.deliver  userInfo: folder (path); action "transcribe", "send" or "debug"
+///     (copies the debug info);
 ///     target (thread id) implies send; engine implies transcribe. No action: the card's button.
 ///   <bundle id>.history  opens the full list
 func listenForUsageBar() {
@@ -515,8 +539,10 @@ func listenForUsageBar() {
     }
     let info = note.userInfo ?? [:]
     let action = info["action"] as? String
-    log("usage bar asked to \(action ?? "act on") \(recording.id)")
-    if action == "send" || info["target"] != nil {
+    Events.add(recording.folder, "usagebar.request", ["action": action ?? "act"])
+    if action == "debug" {
+      History.copyDebugInfo(recording)
+    } else if action == "send" || info["target"] != nil {
       History.send(recording, to: info["target"] as? String)
     } else if action == "transcribe" || info["engine"] != nil {
       History.retranscribe(recording, engine: info["engine"] as? String)
