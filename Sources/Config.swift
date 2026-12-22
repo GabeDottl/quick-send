@@ -23,6 +23,8 @@ struct Config: Codable {
   /// "crosshair" (default): macOS's own `screencapture -i` selection. "freeze": snapshot the
   /// display first and select on the still picture (experimental).
   var screenshotMode = "crosshair"
+  /// Screen recordings are re-encoded at 1280 wide and about this many bits per second.
+  var clipBitrate = 2_000_000
   /// Read Monologue's dictionary (read-only) into the shared vocabulary.
   var monologueSync = true
   /// Used by install.sh for the app bundle and LaunchAgent, and for notification names.
@@ -46,6 +48,7 @@ struct Config: Codable {
     dataFolder = try c.decodeIfPresent(String.self, forKey: .dataFolder) ?? d.dataFolder
     monologueSync = try c.decodeIfPresent(Bool.self, forKey: .monologueSync) ?? d.monologueSync
     screenshotMode = try c.decodeIfPresent(String.self, forKey: .screenshotMode) ?? d.screenshotMode
+    clipBitrate = try c.decodeIfPresent(Int.self, forKey: .clipBitrate) ?? d.clipBitrate
     bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId) ?? d.bundleId
   }
 

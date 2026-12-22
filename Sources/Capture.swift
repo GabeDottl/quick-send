@@ -164,30 +164,88 @@ final class Screenshot {
 
   static func isClip(_ file: URL) -> Bool { file.pathExtension == "mov" }
 
-  /// Re-encodes a clip in place at 1280 wide, aspect kept: a full Retina recording runs about 84 MB a
-  /// minute; this is about a third of that. On failure the original stays.
+  /// Re-encodes a clip in place at 1280 wide and `clipBitrate` (2 Mbit/s by default): a
+  /// Retina recording runs about 10 Mbit/s, and Apple's presets keep that on game motion.
+  /// On failure the original stays.
   @MainActor static func shrink(_ file: URL) async {
     let folder = file.deletingLastPathComponent()
     let small = file.deletingPathExtension().appendingPathExtension("small.mov")
     let before = Events.bytes(file)
+    let bitrate = Config.current.clipBitrate
     let started = Date()
-    Events.add(folder, "shrink.start", ["file": file.lastPathComponent, "bytes": before])
-    guard let export = AVAssetExportSession(
-      asset: AVURLAsset(url: file), presetName: AVAssetExportPreset1280x720)
-    else {
-      return Events.add(folder, "shrink.failed", ["error": "no export session for this file"])
-    }
+    Events.add(folder, "shrink.start", ["file": file.lastPathComponent, "bytes": before, "bitrate": bitrate])
     do {
-      try await export.export(to: small, as: .mov)
+      let size = try await reencode(file, to: small, width: 1280, bitrate: bitrate)
       _ = try FileManager.default.replaceItemAt(file, withItemAt: small)
       Events.add(folder, "shrink.end", [
         "bytesBefore": before, "bytesAfter": Events.bytes(file), "ms": Events.ms(since: started),
+        "width": Int(size.width), "height": Int(size.height), "bitrate": bitrate,
       ])
     } catch {
       Events.add(folder, "shrink.failed", ["error": "\(error)", "ms": Events.ms(since: started)])
       try? FileManager.default.removeItem(at: small)
     }
   }
+
+  /// H.264 at `bitrate`, scaled to at most `width` with the aspect kept; returns the new size.
+  static func reencode(_ source: URL, to output: URL, width: CGFloat, bitrate: Int) async throws
+    -> CGSize
+  {
+    let asset = AVURLAsset(url: source)
+    guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+      throw Failure("no video track in \(source.lastPathComponent)")
+    }
+    let natural = try await track.load(.naturalSize)
+    let scale = min(1, width / natural.width)
+    // H.264 wants even dimensions.
+    let size = CGSize(
+      width: (natural.width * scale / 2).rounded() * 2, height: (natural.height * scale / 2).rounded() * 2)
+    let reader = try AVAssetReader(asset: asset)
+    let frames = AVAssetReaderTrackOutput(
+      track: track,
+      outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+    reader.add(frames)
+    try? FileManager.default.removeItem(at: output)
+    let writer = try AVAssetWriter(outputURL: output, fileType: .mov)
+    let input = AVAssetWriterInput(
+      mediaType: .video,
+      outputSettings: [
+        AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width,
+        AVVideoHeightKey: size.height, AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+        AVVideoCompressionPropertiesKey: [
+          AVVideoAverageBitRateKey: bitrate, AVVideoMaxKeyFrameIntervalDurationKey: 2,
+        ],
+      ])
+    input.transform = try await track.load(.preferredTransform)
+    input.expectsMediaDataInRealTime = false
+    writer.add(input)
+    guard reader.startReading(), writer.startWriting() else {
+      throw reader.error ?? writer.error ?? Failure("could not start re-encoding")
+    }
+    let queue = DispatchQueue(label: "quick-send.reencode")
+    var started = false
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+      input.requestMediaDataWhenReady(on: queue) {
+        while input.isReadyForMoreMediaData {
+          guard let buffer = frames.copyNextSampleBuffer() else {
+            input.markAsFinished()
+            return done.resume()
+          }
+          if !started {
+            writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(buffer))
+            started = true
+          }
+          input.append(buffer)
+        }
+      }
+    }
+    await writer.finishWriting()
+    guard writer.status == .completed, reader.status == .completed else {
+      throw writer.error ?? reader.error ?? Failure("re-encoding stopped early")
+    }
+    return size
+  }
+
 
   /// Still frames for models that cannot watch video: one every 5 s, at most 8 spread over
   /// longer clips, written beside the clip as clip-N-at-1m05s.jpg.

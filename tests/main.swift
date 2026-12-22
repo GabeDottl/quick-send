@@ -272,8 +272,10 @@ await Screenshot.shrink(movie)
 let smallBytes = (try fm.attributesOfItem(atPath: movie.path)[.size] as? Int) ?? 0
 let track = try await AVURLAsset(url: movie).loadTracks(withMediaType: .video).first
 let size = try await track?.load(.naturalSize) ?? .zero
-check(size.width == 1280 && abs(size.height - 1280 * 2234 / 3456) < 2 && smallBytes < bigBytes,
-  "43. a clip is re-encoded in place, 1280 wide, aspect kept (\(Int(size.width))x\(Int(size.height)), \(bigBytes / 1000) KB -> \(smallBytes / 1000) KB)")
+// About clipBitrate x 12 s, give or take the encoder's rate control.
+let budget = Double(Config.current.clipBitrate) * 12 / 8
+check(size.width == 1280 && abs(size.height - 1280 * 2234 / 3456) < 2 && Double(smallBytes) < budget * 1.25,
+  "43. a clip is re-encoded in place at 1280 wide, aspect kept, near clipBitrate (budget \(Int(budget) / 1000) KB) (\(Int(size.width))x\(Int(size.height)), \(bigBytes / 1000) KB -> \(smallBytes / 1000) KB)")
 let frames = Screenshot.frames(of: movie)
 check(frames.map(\.lastPathComponent) == ["clip-2-at-0m00s.jpg", "clip-2-at-0m05s.jpg", "clip-2-at-0m10s.jpg"],
   "44. a 12 s clip sends three frames, named by time (\(frames.map(\.lastPathComponent)))")
