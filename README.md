@@ -4,9 +4,13 @@ Send typed messages, dictation, screenshots, and clips to [T3 Code](https://t3.c
 
 Every message is saved to disk before it is sent, so a crash, a failed transcription or a stopped T3 server leaves it ready to retry.
 
-![The recording pill: cancel, live waveform, send, and the camera button](docs/pill.png)
+![Quick Send recording controls with waveform, cancel and send, plus camera, video and microphone buttons with Control+1, Control+2 and Control+3 shortcuts](docs/pill.png)
 
-[Watch the 24-second playtest demo](https://github.com/GabeDottl/quick-send/releases/download/demo/quick-send-playtest.mp4). It shows the recording shortcuts and what arrives in T3.
+## Playtest demo
+
+https://github.com/user-attachments/assets/f46693fc-3737-42fa-a6c9-c1379eae9b26
+
+[Download the 24-second MP4](https://github.com/GabeDottl/quick-send/releases/download/demo/quick-send-playtest.mp4).
 
 ## First-time setup
 
