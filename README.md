@@ -4,7 +4,7 @@ Send typed messages, dictation, screenshots, and clips to [T3 Code](https://t3.c
 
 Every message is saved to disk before it is sent, so a crash, a failed transcription or a stopped T3 server leaves it ready to retry.
 
-![Quick Send recording controls with waveform, cancel and send, plus camera, video and microphone buttons with Control+1, Control+2 and Control+3 shortcuts](docs/pill.png)
+![Quick Send recording controls with waveform, cancel and send, plus camera, video and microphone buttons with Control+1, Control+2 and Control+3 shortcuts](docs/recording-controls.png)
 
 ## Playtest demo
 
