@@ -16,7 +16,7 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 # The build id on every log line and event: the commit, marked when the tree has changes.
 build=$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo unknown)
 git -C "$here" diff --quiet HEAD 2>/dev/null || build="$build+changes"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "${plist:h}" "$HOME/Library/Logs"
 swiftc -O "$here"/Sources/*.swift -o "$app/Contents/MacOS/t3-quick-send"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

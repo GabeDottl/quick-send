@@ -1,20 +1,21 @@
 # Quick Send
 
-Send typed messages or dictation to [T3 Code](https://t3.codes), Codex Desktop or Claude Code Desktop from any app on your Mac. T3 also accepts screenshots, video clips and audio clips.
+Send typed messages, dictation, screenshots, and clips to [T3 Code](https://t3.codes) from any app on your Mac. Codex Desktop and Claude Code Desktop are optional text destinations for users with an existing Message Agent installation.
 
 Every message is saved to disk before it is sent, so a crash, a failed transcription or a stopped T3 server leaves it ready to retry.
 
 ![The recording pill: cancel, live waveform, send, and the camera button](docs/pill.png)
 
+[Watch the 24-second playtest demo](https://github.com/GabeDottl/quick-send/releases/download/demo/quick-send-playtest.mp4). It shows the recording shortcuts and what arrives in T3.
+
 ## First-time setup
 
-1. **Install the tools.** You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and the desktop app you plan to send to.
+1. **Install the tools.** You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and and T3 Code running locally. In T3 Code, open Settings → About → t3 command and click Install. Check that `~/.local/bin/t3 --help` works.
 2. **Build and install.** Clone this repository and run `./install.sh` in it. The first run creates `~/Library/Application Support/T3 Quick Send/config.json` from `config.example.json`.
-3. **Get a Deepgram key (recommended).** [Deepgram](https://deepgram.com) is the default engine and the most accurate one here.
+3. **Choose a transcription engine.** The default sends your audio and vocabulary hints to [Deepgram](https://deepgram.com).
    - Sign up at [console.deepgram.com](https://console.deepgram.com) and create an API key.
-   - New accounts get a $200 credit. It does not expire, needs no card, and covers about 700 hours of Nova-3 ([pricing](https://deepgram.com/pricing)).
-   - Copy the key, then save it: `(umask 077; pbpaste > "$HOME/Library/Application Support/T3 Quick Send/deepgram-api-key")`. Setting `DEEPGRAM_API_KEY` in the environment works too.
-   - To skip this, set `"speechEngine": "apple"`: Apple Speech is free and runs offline, but it gets names and jargon wrong more often.
+   - Copy the key, then save it: `(umask 077; pbpaste > "$HOME/Library/Application Support/T3 Quick Send/deepgram-api-key")`.
+   - To skip this, set `"speechEngine": "apple"`: Apple Speech runs offline and requires the speech helper bundled with T3 Code. Set `appleSpeechHelper` if T3 is installed in a different location.
 4. **Pick targets.** Both hotkeys send to the thread you last viewed in T3. To pick a different destination, see [Targets](#targets).
 5. **Run `./install.sh` again** if you edited the config.
 6. **Grant permissions** when macOS asks:
@@ -50,7 +51,7 @@ Each hotkey has its own target in `config.json` (`textTarget`, `voiceTarget`):
 - `"codex:last-viewed"` or `"claude:last-viewed"`: use the Desktop app’s navigation or focus state.
 - `"codex:<thread-id>"` or `"claude:<session-id>"`: pin a local Desktop destination. Claude also accepts its `local_…` Desktop ID.
 
-Desktop sends require the Message Agent CLI and its running delivery worker. Set `messageAgent` if its executable lives elsewhere. The text box previews the destination, and Quick Send saves the selected ID before sending so retries use the same destination. Desktop delivery accepts text and transcripts. Quick Send saves any attachments and reports a send error when that route cannot carry them. Dictations records the handoff receipt. A queued message is waiting for delivery. Opening Dictations checks Message Agent for delivery, failure, or handoff to the Desktop delivery queue. A handoff confirms the queue accepted the message. If destination lookup failed, copy the saved text from Dictations and open a new draft after viewing the intended thread.
+Desktop sends require a compatible Message Agent CLI and its running delivery worker. Quick Send does not bundle them. Set `messageAgent` if its executable lives elsewhere. The text box previews the destination, and Quick Send saves the selected ID before sending so retries use the same destination. Desktop delivery accepts text and transcripts. Quick Send saves any attachments and reports a send error when that route cannot carry them. Dictations records the handoff receipt. A queued message is waiting for delivery. Opening Dictations checks Message Agent for delivery, failure, or handoff to the Desktop delivery queue. A handoff confirms the queue accepted the message. If destination lookup failed, copy the saved text from Dictations and open a new draft after viewing the intended thread.
 
 Codex uses the saved Desktop route, so open a local coding thread before triggering Quick Send. Claude uses the last focus time on a local Desktop session. Activity timestamps do not choose the target.
 
@@ -162,7 +163,7 @@ Run `tests/run.sh` for the local scenario suite. For a Desktop smoke test, use t
 3. View chat B without posting there. Repeat and verify the message appears in chat B. Repeat with dictation to check the voice hotkey.
 4. For Codex, leave the coding thread for a regular chat and try again. Check Dictations for the saved draft and routing error.
 
-On the current macOS setup, a Quick Send test message was found in the intended Claude Desktop transcript. Codex exact-address dry run and local route fixtures passed. Live Codex delivery and the two-chat switching test are still open.
+A test message reached the intended Claude Desktop transcript, and switching between two Claude Desktop chats selected the expected session. Codex exact-address dry run and route fixtures passed. Live Codex delivery is still open.
 
 ## Roadmap
 
